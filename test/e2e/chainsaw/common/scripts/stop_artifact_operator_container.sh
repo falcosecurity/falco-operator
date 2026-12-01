@@ -81,7 +81,7 @@ for KILL in $(seq 1 "$MAX_KILLS"); do
   KILLED_ID=""
   for _ in $(seq 1 60); do
     if KILLED_ID=$(kubectl exec -n "$NAMESPACE" "$POD" -c netshoot -- sh -c \
-      'pid=$(pgrep -xo manager) && [ -n "$pid" ] && id=$(grep -oE "[0-9a-f]{64}" /proc/$pid/cgroup | tail -n 1) && [ -n "$id" ] && kill -KILL $pid && echo $id' \
+      'pid=$(pgrep -fo "^/usr/bin/manager( |$)") && [ -n "$pid" ] && id=$(grep -oE "[0-9a-f]{64}" /proc/$pid/cgroup | tail -n 1) && [ -n "$id" ] && kill -KILL $pid && echo $id' \
       2>/dev/null) && [ -n "$KILLED_ID" ]; then
       break
     fi

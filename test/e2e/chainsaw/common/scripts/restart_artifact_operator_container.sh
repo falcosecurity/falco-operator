@@ -8,9 +8,10 @@
 #
 # Relies on apply-assert-falco.yaml's shareProcessNamespace: true and its "netshoot" sidecar:
 # with a shared PID namespace, a process in netshoot can see and signal the artifact-operator
-# container's own process even though it lives in a different container. "manager" is the single
+# container's own process even though it lives in a different container. "/usr/bin/manager" is the single
 # entrypoint binary every falco-operator component image ships (build/Dockerfile's ENTRYPOINT),
-# so it's unique within this Pod (only the artifact-operator container runs it).
+# so it's unique within this Pod (only the artifact-operator container runs it). It is matched on
+# the full command line: busybox 1.37 `pgrep -x` compares argv[0], not the process name.
 #
 # Env vars:
 #   NAMESPACE:   Namespace of the Falco pod.
@@ -35,7 +36,7 @@ fi
 BEFORE_COUNT=$(kubectl get pod -n "$NAMESPACE" "$POD" \
   -o jsonpath='{.status.containerStatuses[?(@.name=="artifact-operator")].restartCount}')
 
-if ! kubectl exec -n "$NAMESPACE" "$POD" -c netshoot -- sh -c 'kill -KILL "$(pgrep -x manager)"'; then
+if ! kubectl exec -n "$NAMESPACE" "$POD" -c netshoot -- sh -c 'pid=$(pgrep -f "^/usr/bin/manager( |$)") && [ -n "$pid" ] && kill -KILL "$pid"'; then
   echo "unable to signal the artifact-operator process from netshoot" >&2
   exit 1
 fi

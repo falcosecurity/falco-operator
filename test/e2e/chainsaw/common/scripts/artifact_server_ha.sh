@@ -17,6 +17,7 @@ OPERATOR_NAME="${OPERATOR_NAME:-falco-operator}"
 SERVICE_NAME="${OPERATOR_SERVICE_NAME:-$OPERATOR_NAME}"
 MAX_RETRIES="${MAX_RETRIES:-90}"
 RETRY_DELAY="${RETRY_DELAY:-1}"
+CHAINSAW_NETSHOOT_IMAGE="${CHAINSAW_NETSHOOT_IMAGE}"
 BACKUP_NAME=artifact-server-ha-backup
 PROBE_NAME=artifact-server-ha-probe
 RULESFILE_NAME=artifact-server-ha-rules
@@ -75,7 +76,7 @@ prepare() {
   jq -e --arg label "$SERVING_LABEL" '.spec.selector[$label] == "true"' \
     "$WORK_DIR/service.json" > /dev/null || fail "artifact Service lacks its serving selector"
 
-  jq '
+  jq --arg netshootImage "$CHAINSAW_NETSHOOT_IMAGE" '
     (.spec.template.spec.containers[] | select(.name == "manager") |
       .securityContext.runAsUser) as $managerUID |
     .spec.replicas = 2 |
@@ -84,7 +85,7 @@ prepare() {
       (.args = ((.args // [] | map(select(test("^--leader-elect(=|$)") | not))) +
         ["--leader-elect=true"]) | del(.livenessProbe)) |
     .spec.template.spec.containers += [{
-      name: "artifact-ha-control", image: "nicolaka/netshoot",
+      name: "artifact-ha-control", image: $netshootImage,
       command: ["sleep", "infinity"],
       securityContext: {
         runAsUser: ($managerUID // .spec.template.spec.securityContext.runAsUser // 65532),
@@ -223,7 +224,7 @@ failover() {
   else
     fail "unknown failover phase: $phase"
   fi
-  pid=$(kube exec -n "$OPERATOR_NAMESPACE" "$leader" -c artifact-ha-control -- pgrep -x manager)
+  pid=$(kube exec -n "$OPERATOR_NAMESPACE" "$leader" -c artifact-ha-control -- pgrep -f '^/usr/bin/manager( |$)')
   [[ "$pid" =~ ^[0-9]+$ ]] || fail "expected exactly one manager process"
   jq -n --arg pod "$leader" --arg uid "$uid" --arg pid "$pid" \
     '{data: {stopped: ({pod: $pod, uid: $uid, pid: $pid} | tojson)}}' > "$WORK_DIR/stopped.json"
