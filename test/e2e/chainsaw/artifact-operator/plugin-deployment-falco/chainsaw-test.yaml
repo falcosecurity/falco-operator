@@ -183,7 +183,7 @@ spec:
                         imagePullPolicy: Never
                         args: ["--enforce-requirements=true"]
                       - name: netshoot
-                        image: nicolaka/netshoot
+                        image: (env('CHAINSAW_NETSHOOT_IMAGE'))
                         command: ["sleep", "infinity"]
                         stdin: true
                         tty: true

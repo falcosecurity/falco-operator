@@ -22,6 +22,9 @@ KIND_VERSION ?= v0.32.0
 KIND_NODE_IMAGE ?= kindest/node:v1.36.1@sha256:3489c7674813ba5d8b1a9977baea8a6e553784dab7b84759d1014dbd78f7ebd5
 # renovate: datasource=github-releases depName=kyverno/chainsaw
 CHAINSAW_VERSION ?= v0.2.15
+# Debug sidecar the e2e tests use to signal processes in other containers. Pinned by digest:
+# :latest moved to an Alpine whose busybox `pgrep -x` no longer matches them.
+NETSHOOT_IMAGE ?= nicolaka/netshoot:v0.16@sha256:b09d9b21381f47a79b3cbcb30da25266dc17186ea00ae65e99fdc51396f48e70
 # renovate: datasource=github-releases depName=telepresenceio/telepresence
 TELEPRESENCE_VERSION ?= v2.21.1
 # renovate: datasource=github-releases depName=falcosecurity/falcoctl

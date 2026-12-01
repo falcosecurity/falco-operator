@@ -14,6 +14,7 @@
 # silently defaulting to some particular person's image):
 #   - CHAINSAW_FALCO_IMAGE
 #   - CHAINSAW_ARTIFACT_OPERATOR_IMAGE
+#   - CHAINSAW_NETSHOOT_IMAGE
 #
 # Optional bindings:
 #   - falco_type:              "DaemonSet" or "Deployment". Default: "DaemonSet".
@@ -75,7 +76,7 @@ spec:
                       - ($enforce_requirements)
                     env: ($artifact_operator_env)
                   - name: netshoot
-                    image: nicolaka/netshoot
+                    image: (env('CHAINSAW_NETSHOOT_IMAGE'))
                     command: ["sleep", "infinity"]
                     stdin: true
                     tty: true

@@ -121,7 +121,7 @@ spec:
               spec:
                 containers:
                   - name: netshoot
-                    image: nicolaka/netshoot
+                    image: (env('CHAINSAW_NETSHOOT_IMAGE'))
                     command: ["sleep", "infinity"]
                     volumeMounts:
                       - name: client-certificate
