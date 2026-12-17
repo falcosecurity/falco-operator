@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -84,4 +85,30 @@ func TestExtractAsUnstructuredPreservesFieldOwnership(t *testing.T) {
 			require.Equal(t, before, obj)
 		})
 	}
+}
+
+func TestExtractAsUnstructuredClusterScopedWithoutMetadataFields(t *testing.T) {
+	cr := &rbacv1.ClusterRole{
+		TypeMeta: metav1.TypeMeta{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "ClusterRole"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "test-cluster-role",
+			ManagedFields: []metav1.ManagedFieldsEntry{{
+				Manager:    "operator",
+				Operation:  metav1.ManagedFieldsOperationApply,
+				APIVersion: "rbac.authorization.k8s.io/v1",
+				FieldsType: "FieldsV1",
+				FieldsV1:   &metav1.FieldsV1{Raw: []byte(`{"f:rules":{}}`)},
+			}},
+		},
+		Rules: []rbacv1.PolicyRule{{
+			APIGroups: []string{""},
+			Resources: []string{"nodes"},
+			Verbs:     []string{"get"},
+		}},
+	}
+
+	extracted, err := ExtractAsUnstructured(cr, "operator")
+	require.NoError(t, err)
+	require.NotNil(t, extracted)
+	require.Equal(t, map[string]any{"name": "test-cluster-role"}, extracted.Object["metadata"])
 }

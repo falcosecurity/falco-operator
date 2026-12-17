@@ -65,16 +65,14 @@ func ExtractAsUnstructured(obj runtime.Object, fieldManager string) (*unstructur
 	// Copy identity fields (name, namespace) from the original object.
 	// Managed fields don't track these as they're part of the object key,
 	// but we need them for accurate comparison with desired state.
-	if meta, ok := m["metadata"].(map[string]any); ok {
-		meta["name"] = accessor.GetName()
-		if ns := accessor.GetNamespace(); ns != "" {
-			meta["namespace"] = ns
-		}
-	} else {
-		m["metadata"] = map[string]any{
-			"name":      accessor.GetName(),
-			"namespace": accessor.GetNamespace(),
-		}
+	meta, ok := m["metadata"].(map[string]any)
+	if !ok {
+		meta = map[string]any{}
+		m["metadata"] = meta
+	}
+	meta["name"] = accessor.GetName()
+	if ns := accessor.GetNamespace(); ns != "" {
+		meta["namespace"] = ns
 	}
 
 	return &unstructured.Unstructured{Object: m}, nil

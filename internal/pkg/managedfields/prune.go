@@ -17,19 +17,19 @@
 package managedfields
 
 import (
-	"reflect"
 	"slices"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
-// PruneEmptyFields removes empty maps, slices, and zero-value fields from the provided
+// PruneEmptyFields removes empty maps, empty slices and nil values from the provided
 // unstructured.Unstructured object. This is useful before comparison to avoid false positives.
+// Zero values such as 0, "" and false are kept because they were set explicitly.
 func PruneEmptyFields(u *unstructured.Unstructured) {
 	pruneEmptyFields(u.Object)
 }
 
-// pruneEmptyFields recursively removes empty maps and slices from a map[string]interface{}.
+// pruneEmptyFields recursively removes empty maps, empty slices and nil values from a map[string]any.
 func pruneEmptyFields(m map[string]any) {
 	for k, v := range m {
 		switch val := v.(type) {
@@ -74,24 +74,8 @@ func pruneEmptyFields(m map[string]any) {
 			if len(val) == 0 {
 				delete(m, k)
 			}
-		default:
-			rv := reflect.ValueOf(v)
-			// Don't delete boolean fields even if they're false
-			if rv.Kind() == reflect.Bool {
-				continue
-			}
-			// Don't delete pointer fields that point to zero values (user explicitly set them)
-			// Only delete if the pointer itself is nil
-			if rv.Kind() == reflect.Pointer {
-				if rv.IsNil() {
-					delete(m, k)
-				}
-				continue
-			}
-			// For non-pointer, non-bool types, delete if zero value
-			if !rv.IsValid() || rv.IsZero() {
-				delete(m, k)
-			}
+		case nil:
+			delete(m, k)
 		}
 	}
 }
