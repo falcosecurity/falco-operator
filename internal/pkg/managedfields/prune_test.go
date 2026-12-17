@@ -95,14 +95,22 @@ func TestPruneEmptyFields(t *testing.T) {
 			},
 		},
 		{
-			name: "removes zero values for non-bool types",
+			name: "keeps zero values and removes nil values",
 			input: map[string]any{
+				"metadata": map[string]any{
+					"creationTimestamp": nil,
+				},
 				"spec": map[string]any{
-					"replicas": 0,
-					"name":     "",
+					"replicas":     int64(0),
+					"nodeSelector": map[string]any{"node-role.kubernetes.io/control-plane": ""},
 				},
 			},
-			expected: map[string]any{},
+			expected: map[string]any{
+				"spec": map[string]any{
+					"replicas":     int64(0),
+					"nodeSelector": map[string]any{"node-role.kubernetes.io/control-plane": ""},
+				},
+			},
 		},
 		{
 			name: "removes empty maps from slices",

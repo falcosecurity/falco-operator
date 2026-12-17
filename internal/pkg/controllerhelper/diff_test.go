@@ -178,6 +178,71 @@ func TestDiff_Success(t *testing.T) {
 	})
 }
 
+func TestDiff_EmptyValues(t *testing.T) {
+	current := builders.NewConfigMap().WithName("test").WithData(map[string]string{"key": ""}).Build()
+	current.ManagedFields = []metav1.ManagedFieldsEntry{
+		{
+			Manager:    "test-controller",
+			Operation:  metav1.ManagedFieldsOperationApply,
+			APIVersion: "v1",
+			FieldsType: "FieldsV1",
+			FieldsV1:   &metav1.FieldsV1{Raw: []byte(`{"f:data":{"f:key":{}}}`)},
+		},
+	}
+
+	t.Run("no diff when an empty value matches", func(t *testing.T) {
+		desired := &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "v1",
+				"kind":       "ConfigMap",
+				"metadata":   map[string]any{"name": "test"},
+				"data":       map[string]any{"key": ""},
+			},
+		}
+
+		result, err := Diff(current, desired, "test-controller")
+
+		require.NoError(t, err)
+		assert.Equal(t, "no changes", FormatChangedFields(result))
+	})
+
+	t.Run("detects a removed empty value", func(t *testing.T) {
+		desired := &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "v1",
+				"kind":       "ConfigMap",
+				"metadata":   map[string]any{"name": "test"},
+			},
+		}
+
+		result, err := Diff(current, desired, "test-controller")
+
+		require.NoError(t, err)
+		assert.False(t, result.Removed.Empty(), "removing a key with an empty value must show up as Removed")
+	})
+
+	t.Run("ignores the status of the desired object", func(t *testing.T) {
+		labels := map[string]string{"app": "falco"}
+		current := builders.NewDaemonSet().WithName("test").WithLabels(labels).Build()
+		current.ManagedFields = []metav1.ManagedFieldsEntry{
+			{
+				Manager:    "test-controller",
+				Operation:  metav1.ManagedFieldsOperationApply,
+				APIVersion: "apps/v1",
+				FieldsType: "FieldsV1",
+				FieldsV1:   &metav1.FieldsV1{Raw: []byte(`{"f:metadata":{"f:labels":{"f:app":{}}}}`)},
+			},
+		}
+		desired, err := ToUnstructured(builders.NewDaemonSet().WithName("test").WithLabels(labels).Build())
+		require.NoError(t, err)
+
+		result, err := Diff(current, desired, "test-controller")
+
+		require.NoError(t, err)
+		assert.Equal(t, "no changes", FormatChangedFields(result))
+	})
+}
+
 func TestErrNoManagedFields(t *testing.T) {
 	t.Run("error message is descriptive", func(t *testing.T) {
 		assert.Contains(t, ErrNoManagedFields.Error(), "no managed fields")
