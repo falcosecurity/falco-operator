@@ -341,6 +341,58 @@ func TestReconcile_UpdateDeployment(t *testing.T) {
 	assert.Equal(t, int32(3), *deployment.Spec.Replicas)
 }
 
+// TestReconcile_ZeroValuesInPodTemplate tests that zero and empty values added to
+// or removed from the pod template reach an existing DaemonSet.
+func TestReconcile_ZeroValuesInPodTemplate(t *testing.T) {
+	ctx := context.Background()
+	falco := createFalco(t, ctx, &instancev1alpha1.Falco{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-zero-values",
+			Namespace: testutil.TestNamespace,
+		},
+		Spec: instancev1alpha1.FalcoSpec{
+			Type: new(resources.ResourceTypeDaemonSet),
+		},
+	})
+
+	reconciler := newTestReconciler()
+	reconcileN(t, ctx, reconciler, falco.Name, 3)
+
+	key := types.NamespacedName{Name: falco.Name, Namespace: testutil.TestNamespace}
+	fetched := &instancev1alpha1.Falco{}
+	require.NoError(t, k8sClient.Get(ctx, key, fetched))
+	fetched.Spec.PodTemplateSpec = &corev1.PodTemplateSpec{
+		Spec: corev1.PodSpec{
+			Containers:                    []corev1.Container{{Name: "falco"}},
+			NodeSelector:                  map[string]string{"node-role.kubernetes.io/control-plane": ""},
+			TerminationGracePeriodSeconds: new(int64(0)),
+		},
+	}
+	require.NoError(t, k8sClient.Update(ctx, fetched))
+	reconcileN(t, ctx, reconciler, falco.Name, 1)
+
+	daemonset := &appsv1.DaemonSet{}
+	require.NoError(t, k8sClient.Get(ctx, key, daemonset))
+	assert.Contains(t, daemonset.Spec.Template.Spec.NodeSelector, "node-role.kubernetes.io/control-plane")
+	assert.Equal(t, int64(0), *daemonset.Spec.Template.Spec.TerminationGracePeriodSeconds)
+
+	// No further apply once the DaemonSet matches the desired state.
+	resourceVersion := daemonset.ResourceVersion
+	reconcileN(t, ctx, reconciler, falco.Name, 3)
+	require.NoError(t, k8sClient.Get(ctx, key, daemonset))
+	assert.Equal(t, resourceVersion, daemonset.ResourceVersion)
+
+	// Removing the fields reaches the DaemonSet as well.
+	require.NoError(t, k8sClient.Get(ctx, key, fetched))
+	fetched.Spec.PodTemplateSpec = nil
+	require.NoError(t, k8sClient.Update(ctx, fetched))
+	reconcileN(t, ctx, reconciler, falco.Name, 1)
+
+	require.NoError(t, k8sClient.Get(ctx, key, daemonset))
+	assert.NotContains(t, daemonset.Spec.Template.Spec.NodeSelector, "node-role.kubernetes.io/control-plane")
+	assert.NotEqual(t, int64(0), *daemonset.Spec.Template.Spec.TerminationGracePeriodSeconds)
+}
+
 // TestReconcile_SwitchFromDeploymentToDaemonSet tests switching resource type.
 func TestReconcile_SwitchFromDeploymentToDaemonSet(t *testing.T) {
 	ctx := context.Background()

@@ -51,6 +51,10 @@ func Diff(current runtime.Object, desired *unstructured.Unstructured, fieldManag
 	// Deep copy desired to avoid modifying the original
 	desiredCopy := desired.DeepCopy()
 
+	// Main-resource SSA never owns the status subresource, though typed structs
+	// such as DaemonSet serialize zero-valued status fields when converted.
+	delete(desiredCopy.Object, "status")
+
 	// Prune empty fields before comparison
 	managedfields.PruneEmptyFields(extracted)
 	managedfields.PruneEmptyFields(desiredCopy)
