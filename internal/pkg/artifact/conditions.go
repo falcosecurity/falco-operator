@@ -18,6 +18,18 @@ package artifact
 
 // Condition reasons.
 const (
+	// ReasonReloadControlUnsupported is the reason of the Event a node records when its pod is set
+	// up for Falco's reload control socket but its Falco is too old to have one.
+	ReasonReloadControlUnsupported = "ReloadControlUnsupported"
+
+	// ReasonReloadFailed is the reason of the Event a node records when it has not been able to ask
+	// Falco to reload, or has had no answer, for long enough that Falco starting up no longer explains it.
+	ReasonReloadFailed = "ReloadFailed"
+
+	// ReasonReloadRejected is the reason of the Event a node records when Falco refuses to load the
+	// artifacts on disk and keeps its previous configuration.
+	ReasonReloadRejected = "ReloadRejected"
+
 	// ReasonArtifactRemoveFailed indicates a source withdrawn from the spec could not be removed from the node.
 	ReasonArtifactRemoveFailed = "ArtifactRemoveFailed"
 

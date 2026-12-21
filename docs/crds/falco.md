@@ -15,7 +15,7 @@ The `Falco` Custom Resource defines a Falco instance in the cluster. The operato
 |-------|------|---------|-------------|
 | `type` | `*string` | `DaemonSet` | Deployment mode: `DaemonSet` or `Deployment` |
 | `replicas` | `*int32` | `1` | Number of replicas (Deployment mode only) |
-| `version` | `*string` | *(built-in default)* | Falco version to deploy. If omitted, the operator resolves it from the Falco container image tag in `podTemplateSpec` when provided, otherwise it uses the built-in default pinned in this operator release. |
+| `version` | `*string` | *(built-in default)* | Falco version to deploy. A version-number or `latest` tag on the Falco container image in `podTemplateSpec` takes precedence. If that image has another kind of tag or is pinned by digest, this field declares the Falco version it holds. If omitted, the operator uses the built-in default pinned in this operator release. |
 | `podTemplateSpec` | `*corev1.PodTemplateSpec` | *(operator defaults)* | Custom pod template to override defaults |
 | `updateStrategy` | `*appsv1.DaemonSetUpdateStrategy` | — | Update strategy for DaemonSet mode |
 | `strategy` | `*appsv1.DeploymentStrategy` | — | Update strategy for Deployment mode |
@@ -112,6 +112,6 @@ spec:
 ## Notes
 
 - When `type` is omitted, the operator defaults to `DaemonSet` mode.
-- When `version` is omitted, the operator resolves the version from the Falco container image tag in `podTemplateSpec` when provided, otherwise it uses the built-in default pinned in this operator release.
+- The operator resolves the Falco version from the Falco container image tag in `podTemplateSpec` when that tag is a version number or `latest`, otherwise from `version`, otherwise, when neither is set, it uses the built-in default pinned in this operator release. Set `version` for an image tagged with something else or pinned by digest: version-dependent behaviour, such as how Falco is reloaded, follows it. A tag that reads as a version number, as a date such as `20260101` or `v20260115` does, is taken for one. Without a declaration the version is unknown, `status.version` shows the tag or the digest, and Falco is reloaded the way every version supports.
 - The `podTemplateSpec` allows full customization of the Falco pod, including the Artifact Operator sidecar (`containers` entry named `artifact-operator`) and the Falco container (named `falco`).
 - Only one Falco CR should be created per namespace to avoid conflicts.

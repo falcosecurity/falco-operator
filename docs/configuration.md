@@ -164,6 +164,8 @@ not to the whole `env` list or every field of the Pod template.
 The following container names are reserved by the operator:
 - `falco` — The main Falco container
 - `artifact-operator`: the Artifact Operator regular sidecar container
+- `reload-control-init`: the init container that prepares the reload socket's directory, with
+  Falco 0.45.0 and later
 
 You can customize these containers in `podTemplateSpec` by matching their names.
 
@@ -219,14 +221,102 @@ the generated URL and requires a certificate matching that URL when using TLS.
 
 ## Artifact Reloads
 
-Artifact reloads are **best effort**. By default,
-the Artifact Operator sends SIGHUP and waits at least **5 seconds** before checking Falco's HTTP
+How the Artifact Operator asks Falco to reload depends on the Falco version of the instance.
+
+### Falco 0.45.0 and later
+
+The Artifact Operator requests the reload through Falco's `reload_control` Unix socket and waits
+until Falco reports that it applied the files on disk. When Falco rejects them, for example
+because of an invalid rules file, it keeps running with its previous configuration. The Artifact
+Operator logs `Falco kept its previous configuration` and records a `ReloadRejected` warning event
+on the node's `ArtifactNode`. Falco does not say which file it refused; its own log gives the
+cause. The event is recorded again when the Artifact Operator restarts while Falco still rejects
+the files, since it requests a reload when it starts.
+
+The Artifact Operator does not retry a rejected reload by itself; it asks again when a file
+changes. Rules files are the exception: every 60 seconds it compares the rules Falco reports in its
+metrics, which the default configuration enables, with the files on disk and requests a reload
+while they differ, which a rejected rules file makes them do. Each of those reloads is rejected
+again, and each makes Falco emit its `hot restart failure` alert, until the rules file is fixed or
+removed.
+
+The event is the only sign of a rejection in Kubernetes, and events expire, after one hour by
+default. A rejected rules file is therefore reported again every minute; a rejected Config or
+plugin is reported once. The `Programmed` condition of an artifact says that its files are
+installed on the node, not that Falco loaded them: it stays `True` while Falco rejects them.
+
+When the Artifact Operator cannot ask Falco to reload, it tries again every 5 seconds: this is
+what a Falco that is still starting looks like. If that lasts more than a minute it records a
+`ReloadFailed` warning event on the node's `ArtifactNode`, with the error, and tries again once a
+minute and whenever a file changes. When Falco accepts the request but neither applies nor rejects
+the reload within a minute, the event is recorded then, and the Artifact Operator keeps waiting
+for that answer, without asking again until a file changes: a second request would restart a
+Falco that is loading the files.
+
+In both cases artifact changes on that node may not be applied, although the pod is ready and the
+artifacts report `Programmed=True`. The usual causes are a `reload_control` socket that is
+disabled or moved and a `FALCO_RELOAD_SOCKET` that does not match it.
+
+`FALCO_RELOAD_COOLDOWN` has no effect here. It is a fixed wait that stands in for the
+confirmation SIGHUP reloads lack; with the socket, the Artifact Operator waits for Falco's answer,
+and a write that arrives meanwhile is followed by one more reload.
+
+The Falco Operator sets this up on the managed pod:
+
+- `reload_control` is enabled in the default Falco configuration, with the socket at
+  `/run/falco/control.sock`;
+- an `emptyDir` volume named `falco-reload-control` is mounted at `/run/falco` in the `falco` and
+  `artifact-operator` containers. Falco refuses to start when another listener uses the directory;
+- an init container named `reload-control-init`, which runs the `artifact-operator` image as
+  UID 0 without capabilities, restricts the volume to mode `0750` as Falco requires. It uses the
+  image and pull policy set on the `artifact-operator` container, so an image set there must come
+  from an operator release with reload socket support: an earlier one does not know the init
+  container's flag, and the pod stays in `Init`;
+- the `artifact-operator` container gets `FALCO_RELOAD_SOCKET`, the path of the socket;
+- the pod no longer sets `shareProcessNamespace: true`, which only reloads with SIGHUP need.
+
+Falco must run as UID 0, its default, for these reloads. The socket's directory belongs to root
+and Falco only accepts a directory it owns; the socket itself admits Falco's user and group only,
+and the `artifact-operator` container reaches it as root.
+
+`reload-control-init` sets no resource requests or limits, like the `artifact-operator` container.
+In a namespace whose ResourceQuota or LimitRange requires them, set them on both in
+`spec.podTemplateSpec`, or the pods are not created.
+
+These are defaults like the rest of the pod, so `spec.podTemplateSpec` is merged over them by name:
+an entry for `reload-control-init` in `initContainers` can set its image or resources and keeps the
+other fields, and a `FALCO_RELOAD_SOCKET` set on the `artifact-operator` container replaces the
+default. The `reload-control-init` entry is ignored for a Falco earlier than 0.45.0, which has no
+such container, so it can stay across a version change. The socket path in Falco's configuration and
+the one given to the Artifact Operator must stay the same, and the listener must stay enabled: do
+not change `reload_control` with a `Config` artifact. With the listener disabled, the Artifact
+Operator keeps retrying and no reload is requested.
+
+The version is the one the operator resolves for the instance: the tag of the `falco` container
+image in `spec.podTemplateSpec` when it is a version number or `latest`, otherwise `spec.version`,
+otherwise the default when neither is set. The `latest` tag follows the latest Falco release, so
+it always uses the socket. An image with any other tag, or pinned by digest, does not tell which
+Falco it holds: declare it in `spec.version`. Until then the instance is reloaded with SIGHUP,
+which every Falco version supports, and `status.version` shows the tag or the digest. A tag that
+reads as a version number is not one of these, and dates do: `20260101`, `v20260115` and
+`2026.01.15-abc` are each taken for a version, whatever `spec.version` says, so give such an image
+another tag. A suffix does not change the version: `0.45.0-debian` is 0.45.0.
+
+When the pod is set up for the socket but its Falco turns out to be earlier than 0.45.0, the
+Artifact Operator leaves reloads to Falco's own file watcher, checks again every minute, and
+records a `ReloadControlUnsupported` warning event on the node's `ArtifactNode`. Correct
+`spec.version` to fix it.
+
+### Falco earlier than 0.45.0
+
+These reloads are **best effort**. The Artifact Operator finds Falco in the pod's shared PID
+namespace, sends it SIGHUP and waits at least **5 seconds** before checking Falco's HTTP
 endpoint or sending another signal. This cooldown reduces repeated signals; it
 does not confirm that a reload completed or prevent every conflict with Falco's
-own file watcher. A future reload API requires separate integration and validation;
-selecting a newer Falco version does not itself enable a different reload mechanism.
+own file watcher.
 
-Configure the cooldown per instance on the `artifact-operator` container:
+Configure the cooldown per instance on the `artifact-operator` container. It only applies to
+reloads with SIGHUP:
 
 ```yaml
 apiVersion: instance.falcosecurity.dev/v1alpha1
@@ -251,7 +341,7 @@ required for the cooldown or the HTTP availability check.
 
 ### Reloads on AppArmor nodes
 
-On nodes where the container runtime applies its default AppArmor profile, such as
+This applies to reloads with SIGHUP, that is, to Falco earlier than 0.45.0. On nodes where the container runtime applies its default AppArmor profile, such as
 containerd's `cri-containerd.apparmor.d`, the Artifact Operator cannot signal Falco. It
 logs `failed to send SIGHUP to Falco; will retry` with `permission denied` every 5 seconds,
 and the `Falco` object and its pods still look healthy. Falco is privileged and therefore
@@ -477,7 +567,7 @@ and each node's ArtifactNode has its own.
 
 | Type | Meaning |
 |------|---------|
-| `Programmed` | Summary: `True` only when every other condition is `True` on every assigned node |
+| `Programmed` | Summary: `True` only when every other condition is `True` on every assigned node. It says the artifact is installed, not that Falco loaded it: see [artifact reloads](#artifact-reloads) |
 | `ResolvedRefs` | The ConfigMap and Secret references resolve |
 | `DependenciesSatisfied` | Falco on the node provides what the artifact requires. Rulesfile and Plugin only; absent when the artifact has no source |
 | `OCIArtifactProgrammed`, `InlineArtifactProgrammed`, `ConfigMapArtifactProgrammed` | The source of that kind is installed |

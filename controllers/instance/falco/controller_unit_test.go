@@ -781,6 +781,32 @@ func TestEnsureConfigMapError(t *testing.T) {
 	assert.Contains(t, err.Error(), "unsupported falco type")
 }
 
+// Only a Falco with the reload_control listener gets it enabled: an earlier one reports the key as
+// a schema violation.
+func TestEnsureConfigMapReloadControl(t *testing.T) {
+	scheme := testutil.Scheme(t, instancev1alpha1.AddToScheme)
+	for version, wantEnabled := range map[string]bool{falcoWithoutSocket: false, falcoWithSocket: true} {
+		for _, kind := range []string{resources.ResourceTypeDeployment, resources.ResourceTypeDaemonSet} {
+			t.Run(version+"/"+kind, func(t *testing.T) {
+				falco := newTestFalcoType(kind)
+				falco.Spec.Version = new(version)
+				cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(falco).Build()
+				r := NewReconciler(cl, scheme, events.NewFakeRecorder(10))
+
+				require.NoError(t, r.ensureConfigMap(t.Context(), falco))
+
+				configMap := &corev1.ConfigMap{}
+				require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(falco), configMap))
+				if wantEnabled {
+					assert.Contains(t, configMap.Data["falco.yaml"], "reload_control:")
+				} else {
+					assert.Equal(t, resources.FalcoDefaults.ConfigMapData[kind], configMap.Data)
+				}
+			})
+		}
+	}
+}
+
 func TestReconcileWorkloadSwitchPreservesPreviousOnInvalidOverlay(t *testing.T) {
 	for _, desiredKind := range []string{resources.ResourceTypeDeployment, resources.ResourceTypeDaemonSet} {
 		t.Run(desiredKind, func(t *testing.T) {
@@ -825,7 +851,8 @@ func TestReconcileWorkloadSwitchPreservesPreviousOnInvalidOverlay(t *testing.T) 
 			replacement.SetKind(desiredKind)
 			require.NoError(t, cl.Get(t.Context(), req.NamespacedName, replacement))
 			require.NoError(t, cl.Get(t.Context(), req.NamespacedName, configMap))
-			assert.Equal(t, resources.FalcoDefaults.ConfigMapData[desiredKind], configMap.Data)
+			wantDefaults := resources.FalcoDefaultsFor(resources.FalcoDefaults.ImageTag)
+			assert.Equal(t, wantDefaults.ConfigMapData[desiredKind], configMap.Data)
 			require.NoError(t, cl.Get(t.Context(), req.NamespacedName, falco))
 			testutil.RequireCondition(t, falco.Status.Conditions, commonv1alpha1.ConditionReconciled.String(),
 				metav1.ConditionTrue, instance.ReasonResourceCreated)

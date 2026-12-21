@@ -211,6 +211,7 @@ func main() {
 	flag.BoolVar(&artifactOperatorAppArmorUnconfined, "artifact-operator-apparmor-unconfined", false,
 		"Run the artifact-operator sidecar with the Unconfined AppArmor profile. Enable on nodes where the "+
 			"container runtime's default AppArmor profile blocks SIGHUP to Falco with permission denied. "+
+			"Only a Falco earlier than 0.45.0 is reloaded with SIGHUP; later versions need no exception. "+
 			"Requires Kubernetes 1.30 or later.")
 	flag.IntVar(&artifactServerMaxConcurrentRequests, "artifact-server-max-concurrent-requests", 0,
 		"Maximum number of concurrent artifact blob transfers the server handles simultaneously. "+

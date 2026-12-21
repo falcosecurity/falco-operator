@@ -59,6 +59,10 @@ func newTestCoordinator(falcoURL string, finder processFinder, killFn func(int, 
 		retryInterval: 30 * time.Millisecond,
 		cooldown:      10 * time.Millisecond,
 		waitTimeout:   200 * time.Millisecond,
+
+		reloadTimeout:     200 * time.Millisecond,
+		failureGrace:      time.Hour,
+		slowRetryInterval: time.Hour,
 	}
 }
 
@@ -97,7 +101,7 @@ func TestNewReloadCoordinator(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			rc := newReloadCoordinator(tc.falcoURL)
+			rc := newReloadCoordinator(tc.falcoURL, "")
 			require.NotNil(t, rc)
 			assert.Equal(t, tc.falcoURL, rc.falcoURL)
 			assert.Equal(t, defaultReloadRetryInterval, rc.retryInterval)
@@ -114,7 +118,7 @@ func TestNewReloadCoordinator(t *testing.T) {
 }
 
 func TestReloadCoordinator_WithCooldown(t *testing.T) {
-	rc := newReloadCoordinator("http://falco:8765")
+	rc := newReloadCoordinator("http://falco:8765", "")
 	assert.Same(t, rc, rc.withCooldown(7*time.Second))
 	assert.Equal(t, 7*time.Second, rc.cooldown)
 

@@ -137,6 +137,9 @@ type Config struct {
 	Namespace string
 	// FalcoBaseURL is the base URL of the Falco REST API on this node.
 	FalcoBaseURL string
+	// ReloadControlSocket is the path of Falco's reload_control Unix socket. Empty means Falco is
+	// reloaded with SIGHUP, which requires sharing its PID namespace.
+	ReloadControlSocket string
 	// ReloadCooldown is how long the reload coordinator lets writes settle before it signals Falco.
 	ReloadCooldown time.Duration
 
@@ -221,13 +224,52 @@ func New(cfg *Config) (*Node, error) {
 	// the reconcilers would silently not report their status cannot be observed.
 	n.status = newStatusPublisher(cfg.Client, cfg.Namespace, cfg.NodeName, cfg.StatusTimings)
 
-	n.reload = newReloadCoordinator(cfg.FalcoBaseURL).withCooldown(cfg.ReloadCooldown)
+	n.reload = newReloadCoordinator(cfg.FalcoBaseURL, cfg.ReloadControlSocket).withCooldown(cfg.ReloadCooldown)
+	n.reload.onUnsupported = n.reportReloadControlUnsupported
+	n.reload.onRejected = n.reportReloadRejected
+	n.reload.onFailed = n.reportReloadFailed
 
 	// The sink is wired here rather than by the caller, so that the watcher cannot be started
 	// without anything consuming what it observes.
 	n.versions = compat.NewVersionsWatcher(cfg.FalcoFetcher, cfg.WatchInterval)
 	n.versions.SetSink(n.OnFalcoVersionsObserved)
 	return n, nil
+}
+
+// reportReloadControlUnsupported records that the Falco of this pod is too old for the reload
+// control socket the pod was set up with.
+func (n *Node) reportReloadControlUnsupported(ctx context.Context, falcoVersion string) {
+	n.warnOnArtifactNode(ctx, artifact.ReasonReloadControlUnsupported,
+		"Falco %s has no reload control socket (requires %s or later), so artifact changes are left to its own file watcher. "+
+			"Declare the version of the Falco image in spec.version of the Falco instance",
+		falcoVersion, compat.ReloadControlMinFalcoVersion)
+}
+
+// reportReloadRejected records that Falco refuses the artifacts now on disk. Falco does not say
+// which file it refuses, so neither does this.
+func (n *Node) reportReloadRejected(ctx context.Context) {
+	n.warnOnArtifactNode(ctx, artifact.ReasonReloadRejected,
+		"Falco rejects the artifacts on this node and keeps its previous configuration. "+
+			"Its log reports the cause as a hot restart failure")
+}
+
+// reportReloadFailed records that Falco cannot be asked to reload, or does not answer. Unlike a
+// rejection, this says nothing about the artifacts: Falco has not looked at them.
+func (n *Node) reportReloadFailed(ctx context.Context, err error) {
+	n.warnOnArtifactNode(ctx, artifact.ReasonReloadFailed,
+		"Falco is not reloading through its reload control socket, so artifact changes on this node may not be applied: %v", err)
+}
+
+// warnOnArtifactNode records a Warning Event on this node's ArtifactNode, the one object that
+// stands for the node. Without it there is nothing to attach the Event to, and the caller's own
+// log entry is all that is left.
+func (n *Node) warnOnArtifactNode(ctx context.Context, reason, messageFmt string, args ...any) {
+	artifactNode := &artifactv1alpha1.ArtifactNode{}
+	if err := n.cl.Get(ctx, client.ObjectKey{Namespace: n.namespace, Name: n.name}, artifactNode); err != nil {
+		ctrl.LoggerFrom(ctx).Error(err, "unable to record an event on the ArtifactNode", "reason", reason)
+		return
+	}
+	artifact.RecordWarning(n.recorder, artifactNode, reason, messageFmt, args...)
 }
 
 // Name is the name of the node, and of its ArtifactNode.

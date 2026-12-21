@@ -1,0 +1,175 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: reload-failed-socket-mismatch
+spec:
+  description: |
+    The sidecar is told to find Falco's reload socket where Falco does not listen. Falco is
+    healthy and the pods are ready, but no reload can be requested. Once that has lasted longer
+    than a starting Falco explains (a minute), every sidecar must record a Warning ReloadFailed
+    Event on its node's ArtifactNode with the error. Removing the wrong path rolls the pods, and
+    reloads are applied again.
+
+  bindings:
+    - name: falco_name
+      value: falco-reload-failed-test
+    - name: test_name
+      value: reload-failed-socket-mismatch
+    - name: rulesfile_name
+      value: reload-e2e-rules
+
+  steps:
+    - name: Create-falco-with-a-wrong-socket-path
+      try:
+        - apply:
+            resource:
+              apiVersion: instance.falcosecurity.dev/v1alpha1
+              kind: Falco
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              spec:
+                type: DaemonSet
+                podTemplateSpec:
+                  spec:
+                    containers:
+                      - name: falco
+                        tty: true
+                      - name: artifact-operator
+                        image: (env('CHAINSAW_ARTIFACT_OPERATOR_IMAGE'))
+                        imagePullPolicy: Never
+                        env:
+                          - name: FALCO_RELOAD_SOCKET
+                            value: /run/falco/elsewhere.sock
+
+    - name: Wait-for-falco-pods-ready
+      use:
+        template: ../../common/_step_templates/wait-falco-pod-ready.yaml
+
+    - name: Apply-a-rulesfile
+      description: A node has an ArtifactNode, where the sidecar reports, once it has an artifact.
+      use:
+        template: ../../common/_step_templates/apply-rulesfile.yaml
+        with:
+          bindings:
+            - name: rulesfile_spec
+              value:
+                inlineRules:
+                  - required_engine_version: "0.30.0"
+                  - rule: Reload e2e rule
+                    desc: Any rule Falco loads
+                    condition: "evt.type = execve"
+                    output: "process=%proc.cmdline"
+                    priority: DEBUG
+
+    - name: Assert-every-sidecar-reports-the-failing-reload
+      try:
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: REASON
+                value: ReloadFailed
+              - name: MAX_RETRIES
+                value: "240"
+            content: bash ../../common/scripts/assert_event_on_every_artifactnode.sh
+
+    - name: Assert-the-event-carries-the-error
+      try:
+        - assert:
+            resource:
+              apiVersion: events.k8s.io/v1
+              kind: Event
+              metadata:
+                namespace: ($namespace)
+              type: Warning
+              reason: ReloadFailed
+              regarding:
+                kind: ArtifactNode
+              (contains(note, 'not reloading through its reload control socket')): true
+        - assert:
+            resource:
+              apiVersion: events.k8s.io/v1
+              kind: Event
+              metadata:
+                namespace: ($namespace)
+              type: Warning
+              reason: ReloadFailed
+              regarding:
+                kind: ArtifactNode
+              (contains(note, 'elsewhere.sock')): true
+
+    - name: Remove-the-wrong-socket-path
+      try:
+        - patch:
+            resource:
+              apiVersion: instance.falcosecurity.dev/v1alpha1
+              kind: Falco
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              spec:
+
+                podTemplateSpec:
+                  spec:
+                    containers:
+                      - name: falco
+                        tty: true
+                      - name: artifact-operator
+                        image: (env('CHAINSAW_ARTIFACT_OPERATOR_IMAGE'))
+                        imagePullPolicy: Never
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: DaemonSet
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              spec:
+                template:
+                  spec:
+                    (containers[?name == 'artifact-operator']):
+                      - (env[?name == 'FALCO_RELOAD_SOCKET']):
+                          - value: /run/falco/control.sock
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: DaemonSet
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              (status.observedGeneration == metadata.generation): true
+              status:
+                (updatedNumberScheduled == desiredNumberScheduled): true
+                (numberReady == desiredNumberScheduled): true
+                (numberAvailable == desiredNumberScheduled): true
+
+    - name: Assert-reloads-are-applied-again
+      try:
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: CONTAINER
+                value: artifact-operator
+              - name: PATTERN
+                value: Falco applied the reload
+              - name: MIN_COUNT
+                value: "1"
+            content: |
+              bash ../../common/scripts/wait_log_on_every_pod.sh
+            check:
+              (to_string(json_parse($stdout).status) == 'success'): true
+
+  catch:
+    - description: Capture debug snapshot on failure
+      script:
+        env:
+          - name: TEST_NAME
+            value: ($test_name)
+          - name: NAMESPACE
+            value: ($namespace)
+          - name: OPERATOR_NAMESPACE
+            value: falco-operator
+        content: |
+          bash ../../common/scripts/debug_snapshot.sh

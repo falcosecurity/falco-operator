@@ -1,0 +1,126 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: falco-reload-socket
+spec:
+  description: |
+    With a Falco that has the reload_control listener (0.45.0 and later), the sidecar reloads
+    Falco through its socket: the pod is set up for it, without a shared PID namespace, a Config
+    forces a reload, and every pod must report one more reload that Falco applied than before the
+    Config. The sidecar requests a reload when it starts, so the first applied
+    reload is waited for before the Config is created and the second is the Config's.
+
+    The sidecar is given no AppArmor profile. On nodes with AppArmor the container runtime then
+    confines it with its default profile, the one that denies SIGHUP to Falco, so there this also
+    shows that the socket needs no exception. A profile cannot be requested here: a pod that asks
+    for one is not started on a node without AppArmor.
+
+  bindings:
+    - name: falco_name
+      value: falco-reload-socket-test
+    - name: test_name
+      value: falco-reload-socket
+    - name: config_name
+      value: falco-reload-socket-config
+
+  steps:
+    - name: Create-falco
+      try:
+        - apply:
+            resource:
+              apiVersion: instance.falcosecurity.dev/v1alpha1
+              kind: Falco
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              spec:
+                type: DaemonSet
+                podTemplateSpec:
+                  spec:
+                    containers:
+                      - name: falco
+                        tty: true
+                      - name: artifact-operator
+                        image: (env('CHAINSAW_ARTIFACT_OPERATOR_IMAGE'))
+                        imagePullPolicy: Never
+
+    - name: Assert-reload-socket-on-daemonset
+      try:
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: DaemonSet
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              spec:
+                template:
+                  spec:
+                    (shareProcessNamespace == null): true
+                    (initContainers[?name == 'reload-control-init']):
+                      - image: (env('CHAINSAW_ARTIFACT_OPERATOR_IMAGE'))
+                    (containers[?name == 'artifact-operator']):
+                      - (securityContext.appArmorProfile == null): true
+                        (env[?name == 'FALCO_RELOAD_SOCKET']):
+                          - value: /run/falco/control.sock
+
+    - name: Wait-for-falco-pods-ready
+      use:
+        template: ../../common/_step_templates/wait-falco-pod-ready.yaml
+
+    - name: Wait-for-the-startup-reload
+      try:
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: CONTAINER
+                value: artifact-operator
+              - name: PATTERN
+                value: Falco applied the reload
+              - name: MIN_COUNT
+                value: "1"
+            content: |
+              bash ../../common/scripts/wait_log_on_every_pod.sh
+            check:
+              (to_string(json_parse($stdout).status) == 'success'): true
+
+    - name: Apply-config-to-force-a-reload
+      use:
+        template: ../../common/_step_templates/apply-assert-config.yaml
+        with:
+          bindings:
+            - name: config_spec
+              value:
+                config:
+                  log_level: info
+
+    - name: Assert-falco-applied-the-reload-for-the-config
+      try:
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: CONTAINER
+                value: artifact-operator
+              - name: PATTERN
+                value: Falco applied the reload
+              - name: MIN_COUNT
+                value: "2"
+            content: |
+              bash ../../common/scripts/wait_log_on_every_pod.sh
+            check:
+              (to_string(json_parse($stdout).status) == 'success'): true
+
+  catch:
+    - description: Capture debug snapshot on failure
+      script:
+        env:
+          - name: TEST_NAME
+            value: ($test_name)
+          - name: NAMESPACE
+            value: ($namespace)
+          - name: OPERATOR_NAMESPACE
+            value: falco-operator
+        content: |
+          bash ../../common/scripts/debug_snapshot.sh

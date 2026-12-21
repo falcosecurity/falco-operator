@@ -36,6 +36,11 @@ func configMapObject() *corev1.ConfigMap {
 }
 
 func TestResolveVersion(t *testing.T) {
+	// declaredVersion is the spec.version of the instances whose image tag does not tell the version.
+	const declaredVersion = "0.44.1"
+	const customTagImage = "custom-registry/falco:my-build"
+	const digestImage = "custom-registry/falco@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
 	tests := []struct {
 		name string
 		obj  *instancev1alpha1.Falco
@@ -83,6 +88,112 @@ func TestResolveVersion(t *testing.T) {
 			},
 			defs: resources.FalcoDefaults,
 			want: "0.38.0",
+		},
+		{
+			name: "image tag that is not a version number is kept when nothing declares the version",
+			obj: &instancev1alpha1.Falco{
+				Spec: instancev1alpha1.FalcoSpec{
+					PodTemplateSpec: &corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{
+								{Name: resources.FalcoDefaults.ContainerName, Image: customTagImage},
+							},
+						},
+					},
+				},
+			},
+			defs: resources.FalcoDefaults,
+			want: "my-build",
+		},
+		{
+			name: "digest is kept when nothing declares the version",
+			obj: &instancev1alpha1.Falco{
+				Spec: instancev1alpha1.FalcoSpec{
+					PodTemplateSpec: &corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{
+								{Name: resources.FalcoDefaults.ContainerName, Image: digestImage},
+							},
+						},
+					},
+				},
+			},
+			defs: resources.FalcoDefaults,
+			want: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		},
+		{
+			name: "spec.version that is not a version number is the tag deployed",
+			obj:  &instancev1alpha1.Falco{Spec: instancev1alpha1.FalcoSpec{Version: new("stable")}},
+			defs: resources.FalcoDefaults,
+			want: "stable",
+		},
+		{
+			name: "image tag that is not a version number defers to spec.version",
+			obj: &instancev1alpha1.Falco{
+				Spec: instancev1alpha1.FalcoSpec{
+					Version: new(declaredVersion),
+					PodTemplateSpec: &corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{
+								{Name: resources.FalcoDefaults.ContainerName, Image: customTagImage},
+							},
+						},
+					},
+				},
+			},
+			defs: resources.FalcoDefaults,
+			want: declaredVersion,
+		},
+		{
+			name: "latest image tag wins over spec.version",
+			obj: &instancev1alpha1.Falco{
+				Spec: instancev1alpha1.FalcoSpec{
+					Version: new(declaredVersion),
+					PodTemplateSpec: &corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{
+								{Name: resources.FalcoDefaults.ContainerName, Image: "custom-registry/falco:latest"},
+							},
+						},
+					},
+				},
+			},
+			defs: resources.FalcoDefaults,
+			want: "latest",
+		},
+		{
+			name: "image pinned by digest defers to spec.version",
+			obj: &instancev1alpha1.Falco{
+				Spec: instancev1alpha1.FalcoSpec{
+					Version: new(declaredVersion),
+					PodTemplateSpec: &corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{
+								{Name: resources.FalcoDefaults.ContainerName, Image: digestImage},
+							},
+						},
+					},
+				},
+			},
+			defs: resources.FalcoDefaults,
+			want: declaredVersion,
+		},
+		{
+			name: "image tag wins over spec.version when neither is a version number",
+			obj: &instancev1alpha1.Falco{
+				Spec: instancev1alpha1.FalcoSpec{
+					Version: new("stable"),
+					PodTemplateSpec: &corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{
+								{Name: resources.FalcoDefaults.ContainerName, Image: "custom-registry/falco:nightly"},
+							},
+						},
+					},
+				},
+			},
+			defs: resources.FalcoDefaults,
+			want: "nightly",
 		},
 		{
 			name: "podspec image tag takes precedence over spec.version",
