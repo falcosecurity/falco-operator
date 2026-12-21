@@ -51,7 +51,7 @@ const (
 	// FalcoTag the default tag used for Falco.
 	FalcoTag = "0.45.2"
 	// MetacollectorTag the default tag used for k8s-metacollector.
-	MetacollectorTag = "0.1.5"
+	MetacollectorTag = "0.1.7"
 	// FalcosidekickTag the default tag used for Falcosidekick.
 	FalcosidekickTag = "2.35.1"
 	// FalcosidekickUITag the default tag used for Falcosidekick UI.
