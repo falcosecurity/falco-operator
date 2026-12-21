@@ -43,7 +43,7 @@ Supported component types:
 
 | Setting | Value |
 |---------|-------|
-| Image | `docker.io/falcosecurity/k8s-metacollector:0.1.5` |
+| Image | `docker.io/falcosecurity/k8s-metacollector:0.1.7` |
 | Default replicas | 1 |
 | Ports | 8080 (metrics), 8081 (health), 45000 (broker-grpc) |
 | Resources | Requests: 100m CPU, 128Mi memory; Limits: 250m CPU, 256Mi memory |
@@ -87,7 +87,7 @@ metadata:
 spec:
   component:
     type: metacollector
-    version: "0.1.5"
+    version: "0.1.7"
   replicas: 1
 ```
 
