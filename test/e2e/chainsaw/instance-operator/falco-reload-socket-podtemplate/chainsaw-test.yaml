@@ -1,0 +1,156 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: falco-reload-socket-podtemplate
+spec:
+  description: |
+    The reload socket setup is part of the defaults of a Falco 0.45.0 and later, so
+    spec.podTemplateSpec is merged over it by name instead of replacing it or being overwritten:
+    an entry for the reload-control-init init container keeps the generated args and mount, the
+    init container runs the image and pull policy set on the artifact-operator container unless it
+    is given its own, a FALCO_RELOAD_SOCKET set on the sidecar replaces the default, and a mount
+    of the user's own at the socket's directory replaces the default one.
+
+    Like falco-version, this only checks what the controller generates: type Deployment, and it
+    never waits for a pod.
+
+  bindings:
+    - name: falco_name
+      value: falco-reload-podtemplate-test
+    - name: test_name
+      value: falco-reload-socket-podtemplate
+    - name: sidecar_image
+      value: registry.example.com/team/artifact-operator:custom
+    - name: init_image
+      value: registry.example.com/team/reload-init:custom
+
+  steps:
+    - name: Create-falco-with-overrides
+      try:
+        - apply:
+            resource:
+              apiVersion: instance.falcosecurity.dev/v1alpha1
+              kind: Falco
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              spec:
+                type: Deployment
+                replicas: 1
+                version: "0.45.0"
+                podTemplateSpec:
+                  spec:
+                    volumes:
+                      - name: my-socket-dir
+                        emptyDir: {}
+                    initContainers:
+                      - name: reload-control-init
+                        resources:
+                          limits:
+                            memory: 32Mi
+                    containers:
+                      - name: falco
+                        volumeMounts:
+                          - name: my-socket-dir
+                            mountPath: /run/falco
+                      - name: artifact-operator
+                        image: ($sidecar_image)
+                        imagePullPolicy: Never
+                        env:
+                          - name: FALCO_RELOAD_SOCKET
+                            value: /run/falco/mine.sock
+
+    - name: Assert-overrides-are-merged-over-the-defaults
+      try:
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: Deployment
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              spec:
+                template:
+                  spec:
+                    (initContainers[?name == 'reload-control-init']):
+                      - image: ($sidecar_image)
+                        imagePullPolicy: Never
+                        args:
+                          - --prepare-reload-socket-dir=/run/falco
+                        resources:
+                          limits:
+                            memory: 32Mi
+                        securityContext:
+                          runAsUser: 0
+                          allowPrivilegeEscalation: false
+                          readOnlyRootFilesystem: true
+                        (volumeMounts[?mountPath == '/run/falco']):
+                          - name: falco-reload-control
+                    (containers[?name == 'falco']):
+                      - (volumeMounts[?mountPath == '/run/falco']):
+                          - name: my-socket-dir
+                    (containers[?name == 'artifact-operator']):
+                      - image: ($sidecar_image)
+                        (env[?name == 'FALCO_RELOAD_SOCKET']):
+                          - value: /run/falco/mine.sock
+        - assert:
+            resource:
+              apiVersion: instance.falcosecurity.dev/v1alpha1
+              kind: Falco
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              status:
+                (conditions[?type == 'Reconciled']):
+                  - status: 'True'
+
+    - name: Give-the-init-container-its-own-image
+      description: An image set on the init container itself is kept, whatever the sidecar's is.
+      try:
+        - patch:
+            resource:
+              apiVersion: instance.falcosecurity.dev/v1alpha1
+              kind: Falco
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              spec:
+                podTemplateSpec:
+                  spec:
+                    initContainers:
+                      - name: reload-control-init
+                        image: ($init_image)
+                    containers:
+                      - name: artifact-operator
+                        image: ($sidecar_image)
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: Deployment
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              spec:
+                template:
+                  spec:
+                    (initContainers[?name == 'reload-control-init']):
+                      - image: ($init_image)
+                        args:
+                          - --prepare-reload-socket-dir=/run/falco
+                    (containers[?name == 'artifact-operator']):
+                      - image: ($sidecar_image)
+                        (env[?name == 'FALCO_RELOAD_SOCKET']):
+                          - value: /run/falco/control.sock
+
+  catch:
+    - description: Capture debug snapshot on failure
+      script:
+        env:
+          - name: TEST_NAME
+            value: ($test_name)
+          - name: NAMESPACE
+            value: ($namespace)
+          - name: OPERATOR_NAMESPACE
+            value: falco-operator
+        content: |
+          bash ../../common/scripts/debug_snapshot.sh

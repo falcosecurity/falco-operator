@@ -279,14 +279,15 @@ var FalcoDefaults = &InstanceDefaults{
 						},
 					},
 				},
-				// Run as root so the sidecar can send SIGHUP to the Falco process in the shared PID
-				// namespace (shareProcessNamespace: true). Falco runs as UID 0; the distroless image
-				// defaults to UID 65532, and a non-root→root kill(2) is blocked by the container
-				// runtime even with CAP_KILL in the effective set on Kubernetes 1.27+ (SeccompDefault
-				// active). Root can always signal root.
-				SecurityContext: &corev1.SecurityContext{
-					RunAsUser: new(int64),
-				},
+				// Run as root, as Falco does, so the sidecar can ask it to reload; the distroless image
+				// defaults to UID 65532. Falco's reload_control socket (0.45.0 and later) admits its own
+				// user and group only. For SIGHUP to the Falco process in the shared PID namespace
+				// (earlier versions), a non-root→root kill(2) is blocked by the container runtime even
+				// with CAP_KILL in the effective set on Kubernetes 1.27+ (SeccompDefault active), while
+				// root can always signal root. Being root is all it needs: it owns the files it
+				// writes, in the volumes it shares with Falco, and neither the socket nor a signal
+				// to a process of its own user takes a capability.
+				SecurityContext: rootWithoutPrivileges(),
 			},
 		},
 	},
@@ -324,6 +325,19 @@ func SetArtifactOperatorEnforceRequirements(enforce bool) {
 		Name:  "ENFORCE_REQUIREMENTS",
 		Value: "false",
 	})
+}
+
+// rootWithoutPrivileges is the security context of the containers that have to be UID 0 and need
+// nothing else from it: no capabilities, no way to gain any, a read-only root filesystem and the
+// container runtime's default seccomp profile.
+func rootWithoutPrivileges() *corev1.SecurityContext {
+	return &corev1.SecurityContext{
+		RunAsUser:                new(int64),
+		AllowPrivilegeEscalation: new(false),
+		ReadOnlyRootFilesystem:   new(true),
+		Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{capabilityAll}},
+		SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+	}
 }
 
 // SetArtifactOperatorAppArmorUnconfined propagates the --artifact-operator-apparmor-unconfined flag to

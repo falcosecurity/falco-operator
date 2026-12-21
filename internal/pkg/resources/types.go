@@ -31,6 +31,9 @@ const (
 	ResourceTypeDaemonSet string = "DaemonSet"
 )
 
+// capabilityAll names every Linux capability in a container's capabilities.drop list.
+const capabilityAll corev1.Capability = "ALL"
+
 // ConfigMapVolumeConfig describes how to mount the instance's ConfigMap as a volume.
 // The ConfigMap name is derived from the CR name at runtime.
 type ConfigMapVolumeConfig struct {

@@ -102,7 +102,8 @@ deletion. See the [ArtifactNode reference](crds/artifactnode.md).
 Desired configuration, installed files and Falco's loaded runtime state are
 distinct. `Programmed=True` is not a reload acknowledgement. Check current
 generations, installed files and Falco behavior when verifying an update.
-[Reloads are best effort](configuration.md#artifact-reloads).
+With Falco 0.45.0 and later Falco confirms each reload and the outcome is reported as events;
+with earlier versions [reloads are best effort](configuration.md#artifact-reloads).
 
 ### Reference Protection
 
@@ -151,5 +152,5 @@ treating a successful API write as proof of installed files or loaded Falco stat
 | Image | Fixed `falcosecurity/artifact-operator` repository; registry selected by `IMAGE_REGISTRY`, tag embedded in the Instance Operator build |
 | Default image | Matching release tag embedded at build time; development Make targets use `dev`, plain Go builds fall back to `latest` |
 | Probes | Startup (`/readyz`, 3s delay), Readiness (`/readyz`, 5s delay), Liveness (`/healthz`, 15s delay) — all on port 8081 |
-| Security context | Runs as root (UID 0) so it can send SIGHUP to Falco; AppArmor `Unconfined` is opt-in, see [Artifact Reloads](configuration.md#artifact-reloads) |
-| Volumes | 3 shared `emptyDir` volumes (config, rulesfiles, plugins) |
+| Security context | Runs as root (UID 0) so it can reach Falco's reload socket, or send it SIGHUP before Falco 0.45.0, and with nothing else: all capabilities dropped, no privilege escalation, a read-only root filesystem and the runtime's default seccomp profile; AppArmor `Unconfined` is opt-in, see [Artifact Reloads](configuration.md#artifact-reloads) |
+| Volumes | 3 shared `emptyDir` volumes (config, rulesfiles, plugins), plus `falco-reload-control` for the reload socket with Falco 0.45.0 and later |

@@ -631,14 +631,20 @@ func TestGenerateApplyConfigurationImageRegistry(t *testing.T) {
 					assert.Equal(t, wantSidecar, mustFindContainer(t, containers, falcoDefs.SidecarContainerName)["image"])
 					initContainers, _, err := unstructured.NestedSlice(result.Object, "spec", "template", "spec", "initContainers")
 					require.NoError(t, err)
+					wantInitContainers := 0
+					if resources.FalcoSupportsReloadControl(instance.ResolveVersion(falco, falcoDefs)) {
+						wantInitContainers++
+						assert.Equal(t, wantSidecar, mustFindContainer(t, initContainers, "reload-control-init")["image"],
+							"the init container must run the sidecar's image")
+					}
 					if tt.extraContainers {
 						assert.Len(t, containers, 3)
-						assert.Len(t, initContainers, 1)
+						assert.Len(t, initContainers, wantInitContainers+1)
 						assert.Equal(t, "docker.io/library/busybox:1.37", mustFindContainer(t, containers, "user-sidecar")["image"])
 						assert.Equal(t, "docker.io/library/alpine:3.21", mustFindContainer(t, initContainers, "user-init")["image"])
 					} else {
 						assert.Len(t, containers, 2)
-						assert.Empty(t, initContainers)
+						assert.Len(t, initContainers, wantInitContainers)
 					}
 
 					first := result.DeepCopy()
@@ -684,7 +690,7 @@ func TestGenerateApplyConfigurationSidecarAppArmorProfile(t *testing.T) {
 		name          string
 		unconfined    bool
 		userProfile   *corev1.AppArmorProfile
-		userReadOnly  bool
+		userWritable  bool
 		wantType      string
 		wantLocalhost string
 	}{
@@ -715,7 +721,7 @@ func TestGenerateApplyConfigurationSidecarAppArmorProfile(t *testing.T) {
 		{
 			name:         "flag profile is kept when the user changes other securityContext fields",
 			unconfined:   true,
-			userReadOnly: true,
+			userWritable: true,
 			wantType:     string(corev1.AppArmorProfileTypeUnconfined),
 		},
 		{
@@ -733,10 +739,10 @@ func TestGenerateApplyConfigurationSidecarAppArmorProfile(t *testing.T) {
 
 				falco := newTestFalcoName()
 				falco.Spec.Type = new(resourceType)
-				if tt.userProfile != nil || tt.userReadOnly {
+				if tt.userProfile != nil || tt.userWritable {
 					securityContext := &corev1.SecurityContext{AppArmorProfile: tt.userProfile}
-					if tt.userReadOnly {
-						securityContext.ReadOnlyRootFilesystem = new(true)
+					if tt.userWritable {
+						securityContext.ReadOnlyRootFilesystem = new(false)
 					}
 					falco.Spec.PodTemplateSpec = &corev1.PodTemplateSpec{
 						Spec: corev1.PodSpec{
@@ -760,7 +766,13 @@ func TestGenerateApplyConfigurationSidecarAppArmorProfile(t *testing.T) {
 				_, hasRunAsUser, _ := unstructured.NestedFieldNoCopy(sidecar, "securityContext", "runAsUser")
 				assert.True(t, hasRunAsUser, "runAsUser default should survive the merge")
 				gotReadOnly, _, _ := unstructured.NestedBool(sidecar, "securityContext", "readOnlyRootFilesystem")
-				assert.Equal(t, tt.userReadOnly, gotReadOnly)
+				assert.Equal(t, !tt.userWritable, gotReadOnly, "read-only by default, unless the user says otherwise")
+				drop, _, _ := unstructured.NestedStringSlice(sidecar, "securityContext", "capabilities", "drop")
+				assert.Equal(t, []string{"ALL"}, drop, "the default capabilities should survive the merge")
+				escalation, found, _ := unstructured.NestedBool(sidecar, "securityContext", "allowPrivilegeEscalation")
+				assert.True(t, found && !escalation, "privilege escalation stays off")
+				seccomp, _, _ := unstructured.NestedString(sidecar, "securityContext", "seccompProfile", "type")
+				assert.Equal(t, string(corev1.SeccompProfileTypeRuntimeDefault), seccomp)
 			})
 		}
 	}
@@ -855,4 +867,210 @@ func TestGenerateApplyConfigurationConfigMapVolume(t *testing.T) {
 		}
 	}
 	assert.True(t, configMapMountFound, "configMap volumeMount should be present")
+}
+
+const (
+	reloadSocketEnv     = "FALCO_RELOAD_SOCKET"
+	reloadSocketDir     = "/run/falco"
+	reloadInitContainer = "reload-control-init"
+	reloadInitArg       = "--prepare-reload-socket-dir=" + reloadSocketDir
+	// falcoWithSocket and falcoWithoutSocket are Falco versions on either side of the reload_control listener.
+	falcoWithSocket    = "0.45.0"
+	falcoWithoutSocket = "0.44.1"
+)
+
+// TestGenerateApplyConfigurationReloadControl verifies that only Falco versions with the
+// reload_control listener get the socket's volume, its init container and the sidecar's
+// FALCO_RELOAD_SOCKET variable, in place of the shared PID namespace.
+func TestGenerateApplyConfigurationReloadControl(t *testing.T) {
+	const volume = "falco-reload-control"
+	const testDigest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	hasMount := func(t *testing.T, container map[string]any) bool {
+		t.Helper()
+		mounts, _, err := unstructured.NestedSlice(container, "volumeMounts")
+		require.NoError(t, err)
+		for _, m := range mounts {
+			if m.(map[string]any)["name"] == volume {
+				return true
+			}
+		}
+		return false
+	}
+	socketEnv := func(t *testing.T, sidecar map[string]any) any {
+		t.Helper()
+		env, _, err := unstructured.NestedSlice(sidecar, "env")
+		require.NoError(t, err)
+		for _, e := range env {
+			if e.(map[string]any)["name"] == reloadSocketEnv {
+				return e.(map[string]any)["value"]
+			}
+		}
+		return nil
+	}
+
+	const customTagImage = "registry.example.com/falco:my-build"
+
+	tests := []struct {
+		name    string
+		version string
+		// image is the falco container image set in spec.podTemplateSpec, if any.
+		image string
+		// wantSocket is whether the pod is set up for reloads through the socket.
+		wantSocket bool
+	}{
+		{name: "0.45 reloads through the socket", version: falcoWithSocket, wantSocket: true},
+		{name: "0.44 keeps SIGHUP", version: falcoWithoutSocket},
+		{name: "latest always reloads through the socket", version: "0.44.0", image: "registry.example.com/falco:latest", wantSocket: true},
+		{name: "latest as the declared version reloads through the socket", version: "latest", wantSocket: true},
+		{name: "a custom tag declared as 0.44 keeps SIGHUP", version: "0.44.2", image: customTagImage},
+		{
+			name: "a digest declared as 0.45 reloads through the socket", version: "0.45.1",
+			image: "registry.example.com/falco@sha256:" + testDigest, wantSocket: true,
+		},
+		{name: "a custom tag with no declared version keeps SIGHUP", image: customTagImage},
+		{name: "a digest with no declared version keeps SIGHUP", image: "registry.example.com/falco@sha256:" + testDigest},
+		{name: "a declared tag that is not a version keeps SIGHUP", version: "my-build"},
+		{name: "a version tag wins over the declared version", version: "0.45.3", image: "registry.example.com/falco:0.44.3"},
+	}
+
+	for _, tt := range tests {
+		for _, kind := range []string{resources.ResourceTypeDaemonSet, resources.ResourceTypeDeployment} {
+			t.Run(tt.name+"/"+kind, func(t *testing.T) {
+				falco := newTestFalcoName()
+				falco.Spec.Type = new(kind)
+				if tt.version != "" {
+					falco.Spec.Version = new(tt.version)
+				}
+				if tt.image != "" {
+					falco.Spec.PodTemplateSpec = &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: falcoDefs.ContainerName, Image: tt.image}},
+					}}
+				}
+
+				result, err := generateApplyConfiguration(falco, kind, "", "")
+				require.NoError(t, err)
+
+				containers := mustGetContainers(t, result)
+				sidecar := mustFindContainer(t, containers, falcoDefs.SidecarContainerName)
+				assert.Equal(t, tt.wantSocket, hasMount(t, mustFindContainer(t, containers, "falco")))
+				assert.Equal(t, tt.wantSocket, hasMount(t, sidecar))
+				initContainers, _, err := unstructured.NestedSlice(result.Object, "spec", "template", "spec", "initContainers")
+				require.NoError(t, err)
+				if tt.wantSocket {
+					assert.Equal(t, "/run/falco/control.sock", socketEnv(t, sidecar))
+					init := mustFindContainer(t, initContainers, reloadInitContainer)
+					assert.Equal(t, []any{reloadInitArg}, init["args"])
+					assert.True(t, hasMount(t, init))
+				} else {
+					assert.Nil(t, socketEnv(t, sidecar))
+					assert.Empty(t, initContainers)
+				}
+
+				sharedPID, _, err := unstructured.NestedBool(result.Object, "spec", "template", "spec", "shareProcessNamespace")
+				require.NoError(t, err)
+				assert.Equal(t, !tt.wantSocket, sharedPID, "only reloads with SIGHUP need the shared PID namespace")
+			})
+		}
+	}
+}
+
+// The reload control setup is part of the defaults, so spec.podTemplateSpec is merged over it field by field.
+// An entry for the reload control init container only adjusts the one the operator defines. A
+// Falco without the socket has none, and what the entry holds is not a container that can run.
+func TestGenerateApplyConfigurationReloadControlInitOverrideWithoutSocket(t *testing.T) {
+	for _, image := range []string{"", "registry.example.com/artifact-operator:custom"} {
+		falco := newTestFalcoName()
+		falco.Spec.Version = new(falcoWithoutSocket)
+		falco.Spec.PodTemplateSpec = &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+			InitContainers: []corev1.Container{
+				{Name: reloadInitContainer, Image: image, Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("32Mi")},
+				}},
+				{Name: "mine", Image: "busybox"},
+			},
+		}}
+
+		result, err := generateApplyConfiguration(falco, resources.ResourceTypeDaemonSet, "", "")
+		require.NoError(t, err)
+
+		initContainers, _, err := unstructured.NestedSlice(result.Object, "spec", "template", "spec", "initContainers")
+		require.NoError(t, err)
+		names := make([]any, 0, len(initContainers))
+		for _, c := range initContainers {
+			names = append(names, c.(map[string]any)["name"])
+		}
+		assert.NotContains(t, names, reloadInitContainer)
+		assert.Contains(t, names, "mine", "the user's own init containers are kept")
+	}
+}
+
+func TestGenerateApplyConfigurationReloadControlUserOverrides(t *testing.T) {
+	const userVolume, userSocket = "mine", "/custom/control.sock"
+	const userSidecarImage = "registry.example.com/artifact-operator:custom"
+	falco := newTestFalcoName()
+	falco.Spec.Version = new(falcoWithSocket)
+	falco.Spec.PodTemplateSpec = &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+		Volumes: []corev1.Volume{{Name: userVolume, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}},
+		InitContainers: []corev1.Container{{
+			Name: reloadInitContainer,
+			Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("32Mi")},
+			},
+		}},
+		Containers: []corev1.Container{
+			{
+				Name:         falcoDefs.ContainerName,
+				VolumeMounts: []corev1.VolumeMount{{Name: userVolume, MountPath: reloadSocketDir}},
+			},
+			{
+				Name:  falcoDefs.SidecarContainerName,
+				Image: userSidecarImage, ImagePullPolicy: corev1.PullNever,
+				Env: []corev1.EnvVar{{Name: reloadSocketEnv, Value: userSocket}},
+			},
+		},
+	}}
+
+	result, err := generateApplyConfiguration(falco, resources.ResourceTypeDaemonSet, "", "")
+	require.NoError(t, err)
+
+	initContainers, _, err := unstructured.NestedSlice(result.Object, "spec", "template", "spec", "initContainers")
+	require.NoError(t, err)
+	init := mustFindContainer(t, initContainers, reloadInitContainer)
+	assert.Equal(t, userSidecarImage, init["image"], "the init container runs the sidecar's image")
+	assert.Equal(t, "Never", init["imagePullPolicy"])
+	assert.Equal(t, []any{reloadInitArg}, init["args"])
+	assert.NotEmpty(t, init["volumeMounts"])
+	limit, _, err := unstructured.NestedString(init, "resources", "limits", "memory")
+	require.NoError(t, err)
+	assert.Equal(t, "32Mi", limit)
+
+	containers := mustGetContainers(t, result)
+	env, _, err := unstructured.NestedSlice(mustFindContainer(t, containers, falcoDefs.SidecarContainerName), "env")
+	require.NoError(t, err)
+	var sockets []any
+	for _, e := range env {
+		if e.(map[string]any)["name"] == reloadSocketEnv {
+			sockets = append(sockets, e.(map[string]any)["value"])
+		}
+	}
+	assert.Equal(t, []any{userSocket}, sockets)
+
+	mounts, _, err := unstructured.NestedSlice(mustFindContainer(t, containers, falcoDefs.ContainerName), "volumeMounts")
+	require.NoError(t, err)
+	var atSocketDir []any
+	for _, m := range mounts {
+		if m.(map[string]any)["mountPath"] == reloadSocketDir {
+			atSocketDir = append(atSocketDir, m.(map[string]any)["name"])
+		}
+	}
+	assert.Equal(t, []any{userVolume}, atSocketDir)
+
+	// An image set on the init container itself is kept.
+	falco.Spec.PodTemplateSpec.Spec.InitContainers[0].Image = "registry.example.com/init:custom"
+	result, err = generateApplyConfiguration(falco, resources.ResourceTypeDaemonSet, "", "")
+	require.NoError(t, err)
+	initContainers, _, err = unstructured.NestedSlice(result.Object, "spec", "template", "spec", "initContainers")
+	require.NoError(t, err)
+	assert.Equal(t, "registry.example.com/init:custom", mustFindContainer(t, initContainers, reloadInitContainer)["image"])
 }

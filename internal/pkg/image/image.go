@@ -60,6 +60,18 @@ func ValidateRegistry(registry string) error {
 	return nil
 }
 
+// DigestFromImage returns the digest the image is pinned by, or empty if it has none or is invalid.
+func DigestFromImage(image string) string {
+	named, err := reference.ParseNormalizedNamed(image)
+	if err != nil {
+		return ""
+	}
+	if digested, ok := named.(reference.Digested); ok {
+		return digested.Digest().String()
+	}
+	return ""
+}
+
 // VersionFromImage returns the explicit image tag, or empty if absent or invalid.
 func VersionFromImage(image string) string {
 	named, err := reference.ParseNormalizedNamed(image)

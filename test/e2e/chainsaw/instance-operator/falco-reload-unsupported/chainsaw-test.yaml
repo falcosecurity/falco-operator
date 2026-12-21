@@ -1,0 +1,243 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: falco-reload-unsupported
+spec:
+  description: |
+    An image pinned by digest does not tell which Falco it holds, so spec.version declares it. Here
+    the declaration is wrong: the image holds 0.44.1, declared as 0.45.0. The pod is set up for the
+    reload socket, which that Falco never opens. Every sidecar must find out from the version
+    Falco itself reports and record a Warning ReloadControlUnsupported Event on its node's
+    ArtifactNode that names the version and the fix, instead of reporting a reload that fails.
+    Falco still starts: it only logs the unknown reload_control key. Correcting spec.version rolls
+    the pods to SIGHUP reloads, which then work.
+
+    The instance is a Deployment, whose Falco runs without a kernel driver, so the test does not
+    depend on an earlier Falco's driver working on the kernel of the machine that runs it.
+
+  bindings:
+    - name: falco_name
+      value: falco-unsupported-test
+    - name: test_name
+      value: falco-reload-unsupported
+    - name: held_version
+      value: "0.44.1"
+    - name: falco_image
+      value: (join('', [(env('CHAINSAW_IMAGE_REGISTRY') || 'docker.io'), '/falcosecurity/falco@sha256:d0cfe422d6ac0e0f20857798f46c7d7273210e1b064b22821e4e6e7f843cde6b']))
+    - name: rulesfile_name
+      value: reload-e2e-rules
+
+  steps:
+    - name: Create-falco-declared-newer-than-its-image
+      try:
+        - apply:
+            resource:
+              apiVersion: instance.falcosecurity.dev/v1alpha1
+              kind: Falco
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              spec:
+                type: Deployment
+                replicas: 1
+                version: "0.45.0"
+                podTemplateSpec:
+                  spec:
+                    containers:
+                      - name: falco
+                        tty: true
+                        image: ($falco_image)
+                      - name: artifact-operator
+                        image: (env('CHAINSAW_ARTIFACT_OPERATOR_IMAGE'))
+                        imagePullPolicy: Never
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: Deployment
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              spec:
+                template:
+                  spec:
+                    (shareProcessNamespace == null): true
+                    (length(volumes[?name == 'falco-reload-control'] || `[]`)): 1
+                    (length(initContainers[?name == 'reload-control-init'] || `[]`)): 1
+                    (containers[?name == 'falco']):
+                      - (length(volumeMounts[?mountPath == '/run/falco'] || `[]`)): 1
+                    (containers[?name == 'artifact-operator']):
+                      - (env[?name == 'FALCO_RELOAD_SOCKET']):
+                          - value: /run/falco/control.sock
+                        (volumeMounts[?mountPath == '/run/falco']):
+                          - name: falco-reload-control
+                            readOnly: true
+        - assert:
+            resource:
+              apiVersion: instance.falcosecurity.dev/v1alpha1
+              kind: Falco
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              status:
+                version: "0.45.0"
+                (conditions[?type == 'Reconciled']):
+                  - status: 'True'
+
+    - name: Wait-for-falco-pods-ready
+      use:
+        template: ../../common/_step_templates/wait-falco-pod-ready.yaml
+
+    - name: Apply-a-rulesfile
+      description: A node has an ArtifactNode, where the sidecar reports, once it has an artifact.
+      use:
+        template: ../../common/_step_templates/apply-rulesfile.yaml
+        with:
+          bindings:
+            - name: rulesfile_spec
+              value:
+                inlineRules:
+                  - required_engine_version: "0.30.0"
+                  - rule: Reload e2e rule
+                    desc: Any rule Falco loads
+                    condition: "evt.type = execve"
+                    output: "process=%proc.cmdline"
+                    priority: DEBUG
+
+    - name: Assert-every-sidecar-reports-the-old-falco
+      try:
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: REASON
+                value: ReloadControlUnsupported
+              - name: MAX_RETRIES
+                value: "180"
+            content: bash ../../common/scripts/assert_event_on_every_artifactnode.sh
+
+    - name: Assert-the-event-names-the-version-and-the-fix
+      try:
+        - assert:
+            resource:
+              apiVersion: events.k8s.io/v1
+              kind: Event
+              metadata:
+                namespace: ($namespace)
+              type: Warning
+              reason: ReloadControlUnsupported
+              regarding:
+                kind: ArtifactNode
+              (contains(note, 'Falco 0.44.1 has no reload control socket')): true
+        - assert:
+            resource:
+              apiVersion: events.k8s.io/v1
+              kind: Event
+              metadata:
+                namespace: ($namespace)
+              type: Warning
+              reason: ReloadControlUnsupported
+              regarding:
+                kind: ArtifactNode
+              (contains(note, 'spec.version')): true
+
+    - name: Assert-the-sidecar-logs-the-cause
+      try:
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: CONTAINER
+                value: artifact-operator
+              - name: PATTERN
+                value: Falco has no reload control socket
+              - name: MIN_COUNT
+                value: "1"
+            content: |
+              bash ../../common/scripts/wait_log_on_every_pod.sh
+            check:
+              (to_string(json_parse($stdout).status) == 'success'): true
+
+    - name: Declare-the-version-the-image-holds
+      try:
+        - patch:
+            resource:
+              apiVersion: instance.falcosecurity.dev/v1alpha1
+              kind: Falco
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              spec:
+
+                version: ($held_version)
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: Deployment
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              spec:
+                template:
+                  spec:
+                    shareProcessNamespace: true
+                    (length(volumes[?name == 'falco-reload-control'] || `[]`)): 0
+                    (length(initContainers[?name == 'reload-control-init'] || `[]`)): 0
+                    (containers[?name == 'falco']):
+                      - (length(volumeMounts[?mountPath == '/run/falco'] || `[]`)): 0
+                    (containers[?name == 'artifact-operator']):
+                      - (length(env[?name == 'FALCO_RELOAD_SOCKET'] || `[]`)): 0
+        - assert:
+            resource:
+              apiVersion: instance.falcosecurity.dev/v1alpha1
+              kind: Falco
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              status:
+                version: ($held_version)
+                (conditions[?type == 'Reconciled']):
+                  - status: 'True'
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: Deployment
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              (status.observedGeneration == metadata.generation): true
+              status:
+                (updatedReplicas == replicas): true
+                (readyReplicas == replicas): true
+                (availableReplicas == replicas): true
+
+    - name: Assert-reloads-work-with-sighup
+      try:
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: CONTAINER
+                value: artifact-operator
+              - name: PATTERN
+                value: available after SIGHUP
+              - name: ABSENT_PATTERN
+                value: failed to send SIGHUP
+              - name: MIN_COUNT
+                value: "1"
+            content: |
+              bash ../../common/scripts/wait_log_on_every_pod.sh
+            check:
+              (to_string(json_parse($stdout).status) == 'success'): true
+
+  catch:
+    - description: Capture debug snapshot on failure
+      script:
+        env:
+          - name: TEST_NAME
+            value: ($test_name)
+          - name: NAMESPACE
+            value: ($namespace)
+          - name: OPERATOR_NAMESPACE
+            value: falco-operator
+        content: |
+          bash ../../common/scripts/debug_snapshot.sh

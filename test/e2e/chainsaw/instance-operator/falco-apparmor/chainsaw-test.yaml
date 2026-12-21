@@ -11,6 +11,11 @@ spec:
     without AppArmor. The suite's operator runs with --artifact-operator-apparmor-unconfined
     off, its default, so the profile here can only come from the podTemplateSpec.
 
+    From Falco 0.45.0 the sidecar reloads Falco through its reload_control socket and sends no
+    signal, so the instance is declared as an earlier version to exercise SIGHUP. The image is
+    pinned by digest, which says nothing about the version it holds, and spec.version declares
+    it; the Falco that runs is a current one, which handles SIGHUP like its predecessors.
+
   bindings:
     - name: falco_name
       value: falco-apparmor-test
@@ -18,6 +23,10 @@ spec:
       value: falco-apparmor
     - name: config_name
       value: falco-apparmor-reload
+    - name: declared_version
+      value: "0.44.1"
+    - name: falco_image
+      value: (join('', [(env('CHAINSAW_IMAGE_REGISTRY') || 'docker.io'), '/falcosecurity/falco@sha256:1562a643953f938e02f47319b5214d93a235f11f646d60e9b8a516fd5a64698e']))
 
   steps:
     - name: Create-falco-with-unconfined-sidecar
@@ -31,11 +40,12 @@ spec:
                 namespace: ($namespace)
               spec:
                 type: DaemonSet
+                version: ($declared_version)
                 podTemplateSpec:
                   spec:
                     containers:
                       - name: falco
-                        image: (env('CHAINSAW_FALCO_IMAGE'))
+                        image: ($falco_image)
                         tty: true
                       - name: artifact-operator
                         image: (env('CHAINSAW_ARTIFACT_OPERATOR_IMAGE'))

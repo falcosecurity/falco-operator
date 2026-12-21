@@ -173,6 +173,7 @@ func GenerateUserOverlay(resourceType, name string, defs *InstanceDefaults, opts
 		}
 		applyVersionOverride(defs, cfg.version, &dep.Spec.Template)
 		applyArtifactClientCertOverlay(defs, cfg.artifactClientCertSecretName, cfg.artifactCABundleConfigMapName, &dep.Spec.Template)
+		followSidecarImage(defs, &dep.Spec.Template)
 		userResource = dep
 	case ResourceTypeDaemonSet:
 		ds := &appsv1.DaemonSet{
@@ -196,6 +197,7 @@ func GenerateUserOverlay(resourceType, name string, defs *InstanceDefaults, opts
 		}
 		applyVersionOverride(defs, cfg.version, &ds.Spec.Template)
 		applyArtifactClientCertOverlay(defs, cfg.artifactClientCertSecretName, cfg.artifactCABundleConfigMapName, &ds.Spec.Template)
+		followSidecarImage(defs, &ds.Spec.Template)
 		userResource = ds
 	default:
 		return nil, fmt.Errorf("unsupported resource type: %s", resourceType)

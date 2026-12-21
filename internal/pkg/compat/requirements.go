@@ -34,6 +34,33 @@ import (
 // It uses major-compatibility semantics: the major version must match exactly.
 const CapabilityPluginAPIVersion = "plugin_api_version"
 
+// ReloadControlMinFalcoVersion is the first Falco release with the reload_control listener.
+const ReloadControlMinFalcoVersion = "0.45.0"
+
+// FalcoLatestTag is the tag of the official Falco image that follows the latest release.
+const FalcoLatestTag = "latest"
+
+// CapabilityFalcoVersion is the key under which Falco's /versions endpoint reports its own version.
+const CapabilityFalcoVersion = "falco_version"
+
+// FalcoHasReloadControl reports whether falcoVersion is a Falco version with the reload_control
+// listener. Only the release counts: a suffix, as in 0.45.0-debian, names a variant or a build
+// of that release, not something older than it.
+func FalcoHasReloadControl(falcoVersion string) bool {
+	version, err := semver.ParseTolerant(falcoVersion)
+	if err != nil {
+		return false
+	}
+	version.Pre = nil
+	return version.GE(semver.MustParse(ReloadControlMinFalcoVersion))
+}
+
+// IsSemver reports whether value is a version number, with the tolerance of SemverAtLeast.
+func IsSemver(value string) bool {
+	_, err := semver.ParseTolerant(value)
+	return err == nil
+}
+
 // SemverAtLeast reports whether available >= required according to semantic-version
 // precedence. Tolerant parsing accepts common forms such as "v1.2.3" and shortened
 // versions such as "19" (interpreted as "19.0.0").

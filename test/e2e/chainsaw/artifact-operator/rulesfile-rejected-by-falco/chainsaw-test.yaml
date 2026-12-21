@@ -1,0 +1,184 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: rulesfile-rejected-by-falco
+spec:
+  description: |
+    A Rulesfile that Falco cannot load is installed like any other, and Falco refuses it when the
+    sidecar asks for the reload through the reload_control socket (Falco 0.45.0 and later). Every
+    sidecar must record a Warning ReloadRejected Event on its node's ArtifactNode, and Falco must
+    keep running with its previous configuration, without restarting. The Rulesfile stays
+    Programmed: that condition says the file is installed, not that Falco loaded it. Deleting the
+    Rulesfile removes the file, and the reload that follows is one Falco applies again.
+
+  bindings:
+    - name: falco_name
+      value: falco-rejected-test
+    - name: test_name
+      value: rulesfile-rejected-by-falco
+    - name: rulesfile_name
+      value: rejected-rules
+
+  steps:
+    - name: Create-falco
+      try:
+        - apply:
+            resource:
+              apiVersion: instance.falcosecurity.dev/v1alpha1
+              kind: Falco
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              spec:
+                type: DaemonSet
+                podTemplateSpec:
+                  spec:
+                    containers:
+                      - name: falco
+                        tty: true
+                      - name: artifact-operator
+                        image: (env('CHAINSAW_ARTIFACT_OPERATOR_IMAGE'))
+                        imagePullPolicy: Never
+
+    - name: Wait-for-falco-pods-ready
+      use:
+        template: ../../common/_step_templates/wait-falco-pod-ready.yaml
+
+    - name: Wait-for-the-startup-reload
+      try:
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: CONTAINER
+                value: artifact-operator
+              - name: PATTERN
+                value: Falco applied the reload
+              - name: MIN_COUNT
+                value: "1"
+            content: |
+              bash ../../common/scripts/wait_log_on_every_pod.sh
+            check:
+              (to_string(json_parse($stdout).status) == 'success'): true
+
+    - name: Apply-a-rulesfile-falco-cannot-load
+      use:
+        template: ../../common/_step_templates/apply-rulesfile.yaml
+        with:
+          bindings:
+            - name: rulesfile_spec
+              value:
+                inlineRules:
+                  - required_engine_version: "0.30.0"
+                  - rule: Rule with a field that does not exist
+                    desc: Falco refuses a condition that uses an unknown field
+                    condition: "this.field.does.not.exist = 1"
+                    output: "never"
+                    priority: DEBUG
+
+    - name: Assert-every-sidecar-reports-the-rejection
+      try:
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: REASON
+                value: ReloadRejected
+              - name: MAX_RETRIES
+                value: "180"
+            content: bash ../../common/scripts/assert_event_on_every_artifactnode.sh
+
+    - name: Assert-the-event-says-what-happened
+      try:
+        - assert:
+            resource:
+              apiVersion: events.k8s.io/v1
+              kind: Event
+              metadata:
+                namespace: ($namespace)
+              type: Warning
+              reason: ReloadRejected
+              regarding:
+                kind: ArtifactNode
+              (contains(note, 'keeps its previous configuration')): true
+
+    - name: Assert-the-rulesfile-is-still-programmed
+      description: Programmed says the file is installed on every node, not that Falco loaded it.
+      try:
+        - assert:
+            resource:
+              apiVersion: artifact.falcosecurity.dev/v1alpha1
+              kind: Rulesfile
+              metadata:
+                name: ($rulesfile_name)
+                namespace: ($namespace)
+              status:
+                (conditions[?type == 'Programmed']):
+                  - status: 'True'
+
+    - name: Assert-falco-kept-running
+      try:
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: FALCO_NAME
+                value: ($falco_name)
+            content: |
+              bash ../../common/scripts/check_no_pod_restarts.sh
+            check:
+              (to_string(json_parse($stdout).status) == 'success'): true
+
+    - name: Delete-the-rulesfile
+      try:
+        - delete:
+            ref:
+              apiVersion: artifact.falcosecurity.dev/v1alpha1
+              kind: Rulesfile
+              name: ($rulesfile_name)
+              namespace: ($namespace)
+
+    - name: Assert-falco-applies-reloads-again
+      try:
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: CONTAINER
+                value: artifact-operator
+              - name: PATTERN
+                value: Falco applied the reload
+              - name: MIN_COUNT
+                value: "2"
+              - name: MAX_RETRIES
+                value: "240"
+            content: |
+              bash ../../common/scripts/wait_log_on_every_pod.sh
+            check:
+              (to_string(json_parse($stdout).status) == 'success'): true
+
+    - name: Assert-falco-never-restarted
+      try:
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: FALCO_NAME
+                value: ($falco_name)
+            content: |
+              bash ../../common/scripts/check_no_pod_restarts.sh
+            check:
+              (to_string(json_parse($stdout).status) == 'success'): true
+
+  catch:
+    - description: Capture debug snapshot on failure
+      script:
+        env:
+          - name: TEST_NAME
+            value: ($test_name)
+          - name: NAMESPACE
+            value: ($namespace)
+          - name: OPERATOR_NAMESPACE
+            value: falco-operator
+        content: |
+          bash ../../common/scripts/debug_snapshot.sh

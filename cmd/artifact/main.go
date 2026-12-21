@@ -79,6 +79,7 @@ func main() {
 	var enableHTTP2 bool
 	var falcoBaseURL string
 	var falcoReloadCooldown time.Duration
+	var falcoReloadSocket, prepareReloadSocketDir string
 	var enforceRequirements bool
 	var kubeAPIQPS float64
 	var kubeAPIBurst int
@@ -107,7 +108,15 @@ func main() {
 		"Base URL for the Falco REST API used to verify plugin compatibility")
 	flag.DurationVar(&falcoReloadCooldown, "falco-reload-cooldown", node.DefaultReloadCooldown,
 		"Minimum pause after SIGHUP before checking Falco's HTTP endpoint or sending another signal. "+
-			"Must be positive. Reloads are best effort; this delay does not guarantee reload completion.")
+			"Must be positive. Reloads are best effort; this delay does not guarantee reload completion. "+
+			"Has no effect with --falco-reload-socket, where Falco confirms each reload.")
+	flag.StringVar(&falcoReloadSocket, "falco-reload-socket", "",
+		"Path of the Unix socket of Falco's reload_control listener (Falco 0.45.0 and later). When set, reloads "+
+			"are requested through it and their outcome is verified. When empty, Falco is reloaded with SIGHUP, "+
+			"which requires sharing its PID namespace.")
+	flag.StringVar(&prepareReloadSocketDir, "prepare-reload-socket-dir", "",
+		"Restrict this directory to its owner and group, as Falco requires of the directory of its "+
+			"reload_control socket, then exit. Meant for an init container: a new emptyDir volume is world-writable.")
 	flag.BoolVar(&enforceRequirements, "enforce-requirements", true,
 		"Block artifact installation when OCI-declared requirements are not satisfied by the running "+
 			"Falco instance, or when they cannot be verified. When false, the operator installs the "+
@@ -152,6 +161,14 @@ func main() {
 	}
 
 	ctrl.SetLogger(logging.FilterEventRejectionOnTerminatingNamespace(zap.New(zap.UseFlagOptions(&opts))))
+
+	if prepareReloadSocketDir != "" {
+		if err := prepareReloadSocketDirectory(prepareReloadSocketDir); err != nil {
+			setupLog.Error(err, "unable to prepare the reload socket directory", "dir", prepareReloadSocketDir)
+			os.Exit(1)
+		}
+		return
+	}
 
 	if artifactDownloadTimeout <= 0 {
 		setupLog.Error(nil, "artifact download timeout must be positive; configure --artifact-download-timeout or ARTIFACT_DOWNLOAD_TIMEOUT")
@@ -368,13 +385,14 @@ func main() {
 	// installed rules require, from disk, and the status entries a previous process published from
 	// the ArtifactNode.
 	falcoNode, err := node.New(&node.Config{
-		Client:         mgr.GetClient(),
-		NodeName:       nodeName,
-		Namespace:      namespace,
-		FalcoBaseURL:   falcoBaseURL,
-		ReloadCooldown: falcoReloadCooldown,
-		Fetcher:        artifactFetcher,
-		Recorder:       mgr.GetEventRecorder("artifact-node/" + nodeName),
+		Client:              mgr.GetClient(),
+		NodeName:            nodeName,
+		Namespace:           namespace,
+		FalcoBaseURL:        falcoBaseURL,
+		ReloadControlSocket: falcoReloadSocket,
+		ReloadCooldown:      falcoReloadCooldown,
+		Fetcher:             artifactFetcher,
+		Recorder:            mgr.GetEventRecorder("artifact-node/" + nodeName),
 		// Whether unmet requirements block an install is the node's policy: every reconciler reads it there.
 		EnforceRequirements: enforceRequirements,
 	})
@@ -468,4 +486,11 @@ func main() {
 		setupLog.Error(err, "problem running manager")
 		os.Exit(1)
 	}
+}
+
+// prepareReloadSocketDirectory restricts dir the way Falco requires of the directory of its
+// reload_control socket: no group write and nothing for others.
+func prepareReloadSocketDirectory(dir string) error {
+	// #nosec G302 -- a directory needs the execute bits; Falco accepts 0750 at most.
+	return os.Chmod(dir, 0o750)
 }

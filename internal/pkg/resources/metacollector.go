@@ -80,7 +80,7 @@ var MetacollectorDefaults = &InstanceDefaults{
 	SecurityContext: &corev1.SecurityContext{
 		AllowPrivilegeEscalation: new(false),
 		Capabilities: &corev1.Capabilities{
-			Drop: []corev1.Capability{"ALL"},
+			Drop: []corev1.Capability{capabilityAll},
 		},
 	},
 	PodSecurityContext: &corev1.PodSecurityContext{

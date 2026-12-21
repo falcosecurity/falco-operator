@@ -21,15 +21,25 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	instancev1alpha1 "github.com/falcosecurity/falco-operator/api/instance/v1alpha1"
+	"github.com/falcosecurity/falco-operator/internal/pkg/compat"
 	"github.com/falcosecurity/falco-operator/internal/pkg/image"
 	"github.com/falcosecurity/falco-operator/internal/pkg/resources"
 )
 
 // ResolveVersion determines the version to use for an instance controller.
 // Resolution priority (highest wins):
-//  1. PodTemplateSpec container image tag (if the main container is present).
-//  2. spec.version from the CR.
-//  3. Default version from the instance defaults.
+//  1. PodTemplateSpec container image tag (if the main container is present), when the tag
+//     identifies a version.
+//  2. spec.version from the CR, when it identifies a version.
+//  3. What the instance runs, when neither identifies a version: the tag or the digest of the
+//     PodTemplateSpec container image, otherwise spec.version, which is then the tag deployed.
+//  4. Default version from the instance defaults, when nothing is set.
+//
+// A version number identifies a version, and so does the "latest" tag, which official images
+// keep on their latest release. Any other tag, or an image pinned by digest, does not tell which
+// version the image holds: spec.version is then how the instance declares it. Without a
+// declaration the result is not a version, and must not be taken for the default one: version
+// dependent behavior then falls back to what every version supports.
 func ResolveVersion(obj client.Object, defs *resources.InstanceDefaults) string {
 	var version *string
 	var podTemplateSpec *corev1.PodTemplateSpec
@@ -43,20 +53,38 @@ func ResolveVersion(obj client.Object, defs *resources.InstanceDefaults) string 
 		podTemplateSpec = o.Spec.PodTemplateSpec
 	}
 
+	var mainImage string
 	if podTemplateSpec != nil {
 		for i := range podTemplateSpec.Spec.Containers {
 			if podTemplateSpec.Spec.Containers[i].Name == defs.ContainerName {
-				if v := image.VersionFromImage(podTemplateSpec.Spec.Containers[i].Image); v != "" {
-					return v
-				}
+				mainImage = podTemplateSpec.Spec.Containers[i].Image
 				break
 			}
 		}
 	}
-
-	if version != nil && *version != "" {
-		return *version
+	tag := image.VersionFromImage(mainImage)
+	declared := ""
+	if version != nil {
+		declared = *version
 	}
 
-	return defs.ImageTag
+	switch {
+	case identifiesVersion(tag):
+		return tag
+	case identifiesVersion(declared):
+		return declared
+	case tag != "":
+		return tag
+	case image.DigestFromImage(mainImage) != "":
+		return image.DigestFromImage(mainImage)
+	case declared != "":
+		return declared
+	default:
+		return defs.ImageTag
+	}
+}
+
+// identifiesVersion reports whether an image tag or a declared version tells which version it is.
+func identifiesVersion(value string) bool {
+	return value == compat.FalcoLatestTag || compat.IsSemver(value)
 }

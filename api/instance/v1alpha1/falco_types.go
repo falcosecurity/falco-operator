@@ -47,6 +47,8 @@ type FalcoSpec struct {
 	// - The version string should match the format of Falco's official
 	//   tags (https://github.com/falcosecurity/falco/releases), typically
 	//   "major.minor.patch" (e.g., "0.39.2").
+	// - When the Falco container runs an image whose tag is not a version number, or an image
+	//   pinned by digest, the image is kept and this field declares the version of Falco it holds.
 	// +optional
 	Version *string `json:"version,omitempty"`
 

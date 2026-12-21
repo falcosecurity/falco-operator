@@ -76,6 +76,8 @@ jobs:
             path: ./test/e2e/chainsaw/artifact-operator/plugin-*
           - name: rulesfile
             path: ./test/e2e/chainsaw/artifact-operator/rulesfile-*
+          - name: reload
+            path: ./test/e2e/chainsaw/artifact-operator/reload-*
           # artifact-* doesn't fit config/plugin/rulesfile: some exercise all three kinds
           # together, others use only Plugin to test kind-agnostic shared plumbing.
           - name: artifact-shared
