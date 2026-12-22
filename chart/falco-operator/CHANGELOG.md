@@ -5,7 +5,15 @@ release numbering uses [semantic versioning](http://semver.org).
 
 ## Unreleased
 
+### Breaking changes
+
+* Refuse `hostPID: true` in a Falco `podTemplateSpec` for a Falco earlier than 0.45.0, or of undeclared version. Falco Operator 0.5.0 accepted it together with `shareProcessNamespace: false`, and the sidecar could then send SIGHUP to the Falco of another pod. Existing pods keep running until the instance is corrected; see [upgrading](../../docs/configuration.md#host-pid-namespace-and-bpf-iterators).
+
+### Other changes
+
 * Add `spec.config.configMapRef` to the Plugin CRD to read a plugin's initialization config from the `initConfig.yaml` key of a ConfigMap, as an alternative to the inline `spec.config.initConfig`.
+* Support `hostPID: true` in a Falco `podTemplateSpec` with Falco 0.45.0 and later, which lets Falco use BPF iterators.
+* Update `status.version` of a Falco only once its workload is applied, so a refused change no longer shows a version that is not deployed.
 
 ## v0.4.0
 

@@ -26,7 +26,7 @@ The `Falco` Custom Resource defines a Falco instance in the cluster. The operato
 |-------|------|-------------|
 | `conditions` | `[]metav1.Condition` | `Reconciled` and `Available` conditions |
 | `resourceType` | `string` | Resolved deployment type (`DaemonSet` or `Deployment`) |
-| `version` | `string` | Resolved Falco version |
+| `version` | `string` | Resolved Falco version of the workload last applied. A change that is refused does not update it |
 
 ## PrintColumns
 
@@ -112,6 +112,7 @@ spec:
 ## Notes
 
 - When `type` is omitted, the operator defaults to `DaemonSet` mode.
-- The operator resolves the Falco version from the Falco container image tag in `podTemplateSpec` when that tag is a version number or `latest`, otherwise from `version`, otherwise, when neither is set, it uses the built-in default pinned in this operator release. Set `version` for an image tagged with something else or pinned by digest: version-dependent behaviour, such as how Falco is reloaded, follows it. A tag that reads as a version number, as a date such as `20260101` or `v20260115` does, is taken for one. Without a declaration the version is unknown, `status.version` shows the tag or the digest, and Falco is reloaded the way every version supports.
+- The operator resolves the Falco version from the Falco container image tag in `podTemplateSpec` when that tag is a version number or `latest`, otherwise from `version`, otherwise, when neither is set, it uses the built-in default pinned in this operator release. Set `version` for an image tagged with something else or pinned by digest: version-dependent behaviour, such as how Falco is reloaded, follows it. A tag that reads as a version number, as a date such as `20260101` or `v20260115` does, is taken for one. Without a declaration the version is unknown, `status.version` shows the tag or the digest, and Falco is reloaded the way every version supports. With `hostPID: true` such an instance is refused instead, and `status.version` does not change.
 - The `podTemplateSpec` allows full customization of the Falco pod, including the Artifact Operator sidecar (`containers` entry named `artifact-operator`) and the Falco container (named `falco`).
+- `hostPID: true` in `podTemplateSpec` needs Falco 0.45.0 or later. See [Host PID namespace and BPF iterators](../configuration.md#host-pid-namespace-and-bpf-iterators).
 - Only one Falco CR should be created per namespace to avoid conflicts.

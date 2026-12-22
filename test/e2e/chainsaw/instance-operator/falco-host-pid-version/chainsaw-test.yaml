@@ -1,0 +1,250 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: falco-host-pid-version
+spec:
+  description: |
+    hostPID in spec.podTemplateSpec needs a Falco that is reloaded through its socket, 0.45.0 or
+    later. For an earlier version, or an image whose version nothing declares, the operator says so
+    in the Reconciled condition and creates or changes nothing. shareProcessNamespace: false, which
+    Kubernetes would accept next to hostPID, does not get around it.
+
+    This only checks what the controller generates: type Deployment, and it never waits for a pod,
+    so the images named here do not have to exist.
+
+  bindings:
+    - name: falco_name
+      value: falco-host-pid-version-test
+    - name: test_name
+      value: falco-host-pid-version
+    - name: custom_image
+      value: docker.io/falcosecurity/falco:my-build
+
+  steps:
+    - name: Falco-0.44-is-refused
+      try:
+        - apply:
+            resource:
+              apiVersion: instance.falcosecurity.dev/v1alpha1
+              kind: Falco
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              spec:
+                type: Deployment
+                replicas: 1
+                version: "0.44.1"
+                podTemplateSpec:
+                  spec:
+                    hostPID: true
+                    shareProcessNamespace: false
+                    containers: []
+        - assert:
+            resource:
+              apiVersion: instance.falcosecurity.dev/v1alpha1
+              kind: Falco
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              (status.conditions[?type == 'Reconciled'].observedGeneration == [metadata.generation]): true
+              status:
+                (version == null): true
+                (conditions[?type == 'Reconciled']):
+                  - status: 'False'
+                    reason: ApplyConfigurationError
+                    message: 'Unable to generate apply configuration: hostPID in spec.podTemplateSpec.spec requires Falco 0.45.0 or later, found "0.44.1"; for a custom tag or a digest, set the image on the falco container in spec.podTemplateSpec and its Falco version in spec.version'
+        - error:
+            resource:
+              apiVersion: apps/v1
+              kind: Deployment
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+
+    - name: Falco-0.45-is-accepted
+      try:
+        - patch:
+            resource:
+              apiVersion: instance.falcosecurity.dev/v1alpha1
+              kind: Falco
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              spec:
+                version: "0.45.0"
+                podTemplateSpec:
+                  spec:
+                    shareProcessNamespace: null
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: Deployment
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              spec:
+                template:
+                  spec:
+                    hostPID: true
+                    (shareProcessNamespace == null): true
+                    (containers[?name == 'falco']):
+                      - image: docker.io/falcosecurity/falco:0.45.0
+        - assert:
+            resource:
+              apiVersion: instance.falcosecurity.dev/v1alpha1
+              kind: Falco
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              (status.conditions[?type == 'Reconciled'].observedGeneration == [metadata.generation]): true
+              status:
+                (conditions[?type == 'Reconciled']):
+                  - status: 'True'
+
+    - name: Undeclared-custom-tag-is-refused
+      description: The workload already running is left as it is.
+      try:
+        - patch:
+            resource:
+              apiVersion: instance.falcosecurity.dev/v1alpha1
+              kind: Falco
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              spec:
+                version: null
+                podTemplateSpec:
+                  spec:
+                    containers:
+                      - name: falco
+                        image: ($custom_image)
+        - assert:
+            resource:
+              apiVersion: instance.falcosecurity.dev/v1alpha1
+              kind: Falco
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              (status.conditions[?type == 'Reconciled'].observedGeneration == [metadata.generation]): true
+              status:
+                version: "0.45.0"
+                (conditions[?type == 'Reconciled']):
+                  - status: 'False'
+                    reason: ApplyConfigurationError
+                    message: 'Unable to generate apply configuration: hostPID in spec.podTemplateSpec.spec requires Falco 0.45.0 or later, found "my-build"; for a custom tag or a digest, set the image on the falco container in spec.podTemplateSpec and its Falco version in spec.version'
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: Deployment
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              spec:
+                template:
+                  spec:
+                    hostPID: true
+                    (shareProcessNamespace == null): true
+                    (containers[?name == 'falco']):
+                      - image: docker.io/falcosecurity/falco:0.45.0
+
+    - name: Custom-tag-declared-as-0.45-is-accepted
+      try:
+        - patch:
+            resource:
+              apiVersion: instance.falcosecurity.dev/v1alpha1
+              kind: Falco
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              spec:
+                version: "0.45.0"
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: Deployment
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              spec:
+                template:
+                  spec:
+                    hostPID: true
+                    (shareProcessNamespace == null): true
+                    (containers[?name == 'falco']):
+                      - image: ($custom_image)
+        - assert:
+            resource:
+              apiVersion: instance.falcosecurity.dev/v1alpha1
+              kind: Falco
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              (status.conditions[?type == 'Reconciled'].observedGeneration == [metadata.generation]): true
+              status:
+                (conditions[?type == 'Reconciled']):
+                  - status: 'True'
+
+    - name: Blanked-reload-socket-is-refused
+      description: The workload already running is left as it is.
+      try:
+        - patch:
+            resource:
+              apiVersion: instance.falcosecurity.dev/v1alpha1
+              kind: Falco
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              spec:
+                podTemplateSpec:
+                  spec:
+                    containers:
+                      - name: falco
+                        image: ($custom_image)
+                      - name: artifact-operator
+                        env:
+                          - name: FALCO_RELOAD_SOCKET
+                            value: ""
+        - assert:
+            resource:
+              apiVersion: instance.falcosecurity.dev/v1alpha1
+              kind: Falco
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              (status.conditions[?type == 'Reconciled'].observedGeneration == [metadata.generation]): true
+              status:
+                version: "0.45.0"
+                (conditions[?type == 'Reconciled']):
+                  - status: 'False'
+                    reason: ApplyConfigurationError
+                    message: 'Unable to generate apply configuration: hostPID in spec.podTemplateSpec.spec requires the reload socket: on the artifact-operator container, FALCO_RELOAD_SOCKET needs a literal value, and command, --falco-reload-socket and arguments named by a variable are not allowed'
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: Deployment
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              spec:
+                template:
+                  spec:
+                    hostPID: true
+                    (shareProcessNamespace == null): true
+                    (containers[?name == 'falco']):
+                      - image: ($custom_image)
+                    (containers[?name == 'artifact-operator']):
+                      - (env[?name == 'FALCO_RELOAD_SOCKET']):
+                          - value: /run/falco/control.sock
+
+  catch:
+    - description: Capture debug snapshot on failure
+      script:
+        env:
+          - name: TEST_NAME
+            value: ($test_name)
+          - name: NAMESPACE
+            value: ($namespace)
+          - name: OPERATOR_NAMESPACE
+            value: falco-operator
+        content: |
+          bash ../../common/scripts/debug_snapshot.sh

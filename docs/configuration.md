@@ -159,6 +159,58 @@ For an environment variable with the same `name`:
 This replacement applies to each explicitly overridden environment variable,
 not to the whole `env` list or every field of the Pod template.
 
+### Host PID namespace and BPF iterators
+
+With the `modern_ebpf` driver, recent Falco versions can read process and file information from the
+kernel with BPF iterators, which is faster than reading `/proc`. Falco only uses them in the root
+PID namespace of the host, so they are off by default. To enable them, run the pod there:
+
+```yaml
+apiVersion: instance.falcosecurity.dev/v1alpha1
+kind: Falco
+metadata:
+  name: falco
+spec:
+  podTemplateSpec:
+    spec:
+      hostPID: true
+      containers: []  # required by the schema; the operator's containers are kept
+```
+
+This needs Falco to be reloaded [through its socket](#falco-0450-and-later): Falco 0.45.0 or later,
+and `FALCO_RELOAD_SOCKET` set on the `artifact-operator` container, as it is by default. Otherwise
+the Artifact Operator would send SIGHUP, and in the host PID namespace that could reach the Falco
+of another pod. The operator then reports `Reconciled=False` with reason `ApplyConfigurationError`
+and leaves an existing workload as it is. That includes:
+
+- a Falco earlier than 0.45.0, or an image with a custom tag or a digest whose version is not
+  declared. Set such an image on the `falco` container and its Falco version in `spec.version`; a
+  custom tag in `spec.version` itself names the image and declares nothing;
+- an `artifact-operator` container whose socket path is not certain: a `FALCO_RELOAD_SOCKET` that is
+  empty, set with `valueFrom` or expanded from a variable (`$(NAME)`), a `--falco-reload-socket`
+  argument, an argument whose name is expanded from a variable, or any `command`. Set the path with
+  a literal `value`.
+
+Kubernetes does not allow `shareProcessNamespace: true` together with `hostPID: true`, so the
+operator refuses that combination in the same way.
+
+`hostPID` applies to every container of the pod. The `artifact-operator` container has no
+capabilities, but it runs as root, so in the host PID namespace it can see every process of the
+node and send signals to those that run as root.
+
+Iterators also depend on the kernel of the node: Linux 5.18 or later for processes, 5.8 or later
+for files. To check that they are in use, look at Falco's metrics. The process iterator is running
+when `falcosecurity_scap_n_evts_task_total` is above 0, and the file iterator when any
+`falcosecurity_scap_n_evts_task_file_*` counter is: there is one for each type of file, and those of
+types not in use, often `memfd`, stay at 0. The counters are absent when Falco keeps iterators off,
+as it does where the node is itself a container, with kind for example: `hostPID` then gives the PID
+namespace of that container.
+
+**Upgrading from v0.5.0:** that version accepted `hostPID: true` with `shareProcessNamespace: false`
+for a Falco earlier than 0.45.0. It is now refused, and until the instance is corrected its existing
+pods keep running, with a sidecar that can still send SIGHUP to the Falco of another pod. Before
+upgrading, move such an instance to Falco 0.45.0 or later, or remove `hostPID`.
+
 ### Reserved names
 
 The following container names are reserved by the operator:
@@ -273,7 +325,8 @@ The Falco Operator sets this up on the managed pod:
   from an operator release with reload socket support: an earlier one does not know the init
   container's flag, and the pod stays in `Init`;
 - the `artifact-operator` container gets `FALCO_RELOAD_SOCKET`, the path of the socket;
-- the pod no longer sets `shareProcessNamespace: true`, which only reloads with SIGHUP need.
+- the pod no longer sets `shareProcessNamespace: true`, which only reloads with SIGHUP need. This
+  is what allows [`hostPID: true`](#host-pid-namespace-and-bpf-iterators).
 
 Falco must run as UID 0, its default, for these reloads. The socket's directory belongs to root
 and Falco only accepts a directory it owns; the socket itself admits Falco's user and group only,
@@ -297,8 +350,9 @@ image in `spec.podTemplateSpec` when it is a version number or `latest`, otherwi
 otherwise the default when neither is set. The `latest` tag follows the latest Falco release, so
 it always uses the socket. An image with any other tag, or pinned by digest, does not tell which
 Falco it holds: declare it in `spec.version`. Until then the instance is reloaded with SIGHUP,
-which every Falco version supports, and `status.version` shows the tag or the digest. A tag that
-reads as a version number is not one of these, and dates do: `20260101`, `v20260115` and
+which every Falco version supports, and `status.version` shows the tag or the digest. With
+`hostPID: true` it is [refused](#host-pid-namespace-and-bpf-iterators) instead, and `status.version`
+does not change. A tag that reads as a version number is not one of these, and dates do: `20260101`, `v20260115` and
 `2026.01.15-abc` are each taken for a version, whatever `spec.version` says, so give such an image
 another tag. A suffix does not change the version: `0.45.0-debian` is 0.45.0.
 

@@ -73,7 +73,8 @@ type FalcoStatus struct {
 	// ResourceType is the resolved Kubernetes resource type (Deployment or DaemonSet).
 	// +optional
 	ResourceType string `json:"resourceType,omitempty"`
-	// Version is the resolved version of Falco being deployed.
+	// Version is the resolved version of Falco being deployed. It is updated once the workload is
+	// applied, so while a change is refused it is still the version of the existing workload.
 	// +optional
 	Version string `json:"version,omitempty"`
 	// Desired number of instances for the Falco deployment.

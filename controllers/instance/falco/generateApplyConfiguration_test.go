@@ -19,6 +19,7 @@ package falco
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"testing"
 	"time"
 
@@ -970,6 +971,98 @@ func TestGenerateApplyConfigurationReloadControl(t *testing.T) {
 				sharedPID, _, err := unstructured.NestedBool(result.Object, "spec", "template", "spec", "shareProcessNamespace")
 				require.NoError(t, err)
 				assert.Equal(t, !tt.wantSocket, sharedPID, "only reloads with SIGHUP need the shared PID namespace")
+			})
+		}
+	}
+}
+
+const hostPIDSharingError = "hostPID and shareProcessNamespace in spec.podTemplateSpec.spec cannot both be true"
+
+// hostPID needs reloads through the socket. With SIGHUP the sidecar would look for Falco among all
+// the processes of the node, whichever setting makes it use SIGHUP.
+func TestGenerateApplyConfigurationHostPID(t *testing.T) {
+	const customImage, blankFlag = "registry.example.com/falco:my-build", "--falco-reload-socket="
+	const unrelatedFlag, variable, expansion = "--zap-log-level=debug", "AAA", "$(AAA)"
+	tests := []struct {
+		name, version, image string
+		shareProcessNS       *bool
+		sidecar              *corev1.Container
+		wantRefused          string
+	}{
+		{name: "default version"},
+		{name: "version with the socket", version: falcoWithSocket},
+		{name: "custom tag declared with the socket", image: customImage, version: falcoWithSocket},
+		{name: "version without the socket", version: falcoWithoutSocket, wantRefused: strconv.Quote(falcoWithoutSocket)},
+		{name: "version without the socket, not sharing", version: falcoWithoutSocket, shareProcessNS: new(false),
+			wantRefused: strconv.Quote(falcoWithoutSocket)},
+		{name: "not sharing", version: falcoWithSocket, shareProcessNS: new(false)},
+		{name: "sharing", version: falcoWithSocket, shareProcessNS: new(true), wantRefused: hostPIDSharingError},
+		{name: "custom tag not declared", image: customImage, wantRefused: strconv.Quote("my-build")},
+		{name: "custom tag as the version", version: "my-build", wantRefused: "set the image on the falco container"},
+		{name: "another socket path", version: falcoWithSocket,
+			sidecar: &corev1.Container{Env: []corev1.EnvVar{{Name: reloadSocketEnv, Value: "/run/falco/other.sock"}}}},
+		{name: "unrelated sidecar settings", version: falcoWithSocket,
+			sidecar: &corev1.Container{Args: []string{unrelatedFlag}, Env: []corev1.EnvVar{{Name: variable, Value: "x"}}}},
+		{name: "socket blanked", version: falcoWithSocket, wantRefused: reloadSocketEnv,
+			sidecar: &corev1.Container{Env: []corev1.EnvVar{{Name: reloadSocketEnv}}}},
+		{name: "socket blanked next to another variable", version: falcoWithSocket, wantRefused: reloadSocketEnv,
+			sidecar: &corev1.Container{Env: []corev1.EnvVar{{Name: variable, Value: "x"}, {Name: reloadSocketEnv}}}},
+		{name: "socket from elsewhere", version: falcoWithSocket, wantRefused: reloadSocketEnv,
+			sidecar: &corev1.Container{Env: []corev1.EnvVar{{Name: reloadSocketEnv, ValueFrom: &corev1.EnvVarSource{
+				FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.annotations['socket']"}}}}}},
+		{name: "socket blanked by a flag", version: falcoWithSocket, wantRefused: reloadSocketEnv,
+			sidecar: &corev1.Container{Args: []string{blankFlag}}},
+		{name: "socket blanked by a later flag", version: falcoWithSocket, wantRefused: reloadSocketEnv,
+			sidecar: &corev1.Container{Args: []string{unrelatedFlag, blankFlag}}},
+		{name: "socket blanked by a single-dash flag", version: falcoWithSocket, wantRefused: reloadSocketEnv,
+			sidecar: &corev1.Container{Args: []string{"-falco-reload-socket="}}},
+		{name: "socket blanked by a flag and a separate value", version: falcoWithSocket, wantRefused: reloadSocketEnv,
+			sidecar: &corev1.Container{Args: []string{"--falco-reload-socket", ""}}},
+		{name: "socket blanked by a flag in the command", version: falcoWithSocket, wantRefused: reloadSocketEnv,
+			sidecar: &corev1.Container{Command: []string{"/usr/bin/manager", blankFlag}}},
+		{name: "socket unset by the command", version: falcoWithSocket, wantRefused: reloadSocketEnv,
+			sidecar: &corev1.Container{Command: []string{"sh", "-c", "unset FALCO_RELOAD_SOCKET; exec /usr/bin/manager"}}},
+		{name: "socket expanded from a variable", version: falcoWithSocket, wantRefused: reloadSocketEnv,
+			sidecar: &corev1.Container{Env: []corev1.EnvVar{{Name: variable}, {Name: reloadSocketEnv, Value: expansion}}}},
+		{name: "socket partly expanded from a variable", version: falcoWithSocket, wantRefused: reloadSocketEnv,
+			sidecar: &corev1.Container{Env: []corev1.EnvVar{{Name: variable}, {Name: reloadSocketEnv, Value: "/run/" + expansion}}}},
+		{name: "flag expanded from a variable", version: falcoWithSocket, wantRefused: reloadSocketEnv,
+			sidecar: &corev1.Container{Args: []string{expansion}, Env: []corev1.EnvVar{{Name: variable, Value: blankFlag}}}},
+		{name: "flag name expanded from a variable", version: falcoWithSocket, wantRefused: reloadSocketEnv,
+			sidecar: &corev1.Container{Args: []string{"--$(AAA)"}, Env: []corev1.EnvVar{{Name: variable, Value: "falco-reload-socket="}}}},
+		{name: "value of another flag expanded from a variable", version: falcoWithSocket,
+			sidecar: &corev1.Container{Args: []string{"--zap-log-level=$(LEVEL)"}, Env: []corev1.EnvVar{{Name: "LEVEL", Value: "debug"}}}},
+	}
+	for _, resourceType := range []string{resources.ResourceTypeDaemonSet, resources.ResourceTypeDeployment} {
+		for _, tt := range tests {
+			t.Run(resourceType+"/"+tt.name, func(t *testing.T) {
+				falco := newTestFalcoName()
+				if tt.version != "" {
+					falco.Spec.Version = new(tt.version)
+				}
+				falco.Spec.PodTemplateSpec = &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+					HostPID: true, ShareProcessNamespace: tt.shareProcessNS,
+				}}
+				if tt.image != "" {
+					falco.Spec.PodTemplateSpec.Spec.Containers = []corev1.Container{{Name: falcoDefs.ContainerName, Image: tt.image}}
+				}
+				if tt.sidecar != nil {
+					sidecar := tt.sidecar.DeepCopy()
+					sidecar.Name = falcoDefs.SidecarContainerName
+					falco.Spec.PodTemplateSpec.Spec.Containers = append(falco.Spec.PodTemplateSpec.Spec.Containers, *sidecar)
+				}
+
+				result, err := generateApplyConfiguration(falco, resourceType, "", "")
+				if tt.wantRefused != "" {
+					require.ErrorContains(t, err, "hostPID")
+					require.ErrorContains(t, err, tt.wantRefused)
+					return
+				}
+				require.NoError(t, err)
+				podSpec, _, err := unstructured.NestedMap(result.Object, "spec", "template", "spec")
+				require.NoError(t, err)
+				assert.Equal(t, true, podSpec["hostPID"])
+				assert.NotEqual(t, true, podSpec["shareProcessNamespace"], "Kubernetes refuses it together with hostPID")
 			})
 		}
 	}
