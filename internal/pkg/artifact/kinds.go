@@ -54,8 +54,8 @@ type KindInfo struct {
 	DeclaresRequirements bool
 	// Glob matches the kind's files in its directory, for a scan that has no list of names.
 	Glob string
-	// ConfigMapKey is the data key a ConfigMap source of this kind is read from. Empty when the kind has
-	// no ConfigMap source.
+	// ConfigMapKey is the data key of the ConfigMap an artifact of this kind references: its ConfigMap source, or
+	// for a Plugin, which is not installed from one, its init config.
 	ConfigMapKey string
 	// OCIArtifactType is the type an OCI artifact of this kind must have when pulled. Unset when the kind
 	// has no OCI source.
@@ -138,6 +138,7 @@ var kinds = []KindInfo{
 		Perm:                 0o755,
 		DeclaresRequirements: true,
 		Glob:                 "*.so",
+		ConfigMapKey:         commonv1alpha1.ConfigMapPluginInitConfigKey,
 		OCIArtifactType:      puller.Plugin,
 		PlatformSpecific:     true,
 		FileName:             pluginFileName,

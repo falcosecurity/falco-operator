@@ -1,0 +1,389 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: plugin-cm-invalid
+spec:
+  description: |
+    Validates that a ConfigMap whose init config cannot be used reports ConfigProgrammed=False and
+    Programmed=False with ResolvedRefs=True, and leaves the installed init config as it is:
+    1. The ConfigMap is updated to hold two YAML documents, of which only one could be used.
+    2. The ConfigMap is updated to hold invalid YAML.
+    3. The Plugin references a ConfigMap without the "initConfig.yaml" key.
+    Correcting the reference and the ConfigMap completes the update.
+
+  bindings:
+    - name: falco_name
+      value: falco-plugin-cm-invalid-test
+    - name: plugin_name
+      value: container
+    - name: cm_name
+      value: plugin-cm-invalid-cm
+    - name: no_key_cm_name
+      value: plugin-cm-invalid-no-key-cm
+    - name: test_name
+      value: plugin-cm-invalid
+
+  steps:
+    - name: Create-falco
+      use:
+        template: ../../common/_step_templates/apply-assert-falco.yaml
+        with:
+          bindings:
+            - name: falco_type
+              value: DaemonSet
+
+    - name: Create-configmap
+      try:
+        - apply:
+            resource:
+              apiVersion: v1
+              kind: ConfigMap
+              metadata:
+                name: ($cm_name)
+                namespace: ($namespace)
+              data:
+                initConfig.yaml: |
+                  label_max_len: 100
+
+    - name: Create-configmap-without-the-key
+      try:
+        - apply:
+            resource:
+              apiVersion: v1
+              kind: ConfigMap
+              metadata:
+                name: ($no_key_cm_name)
+                namespace: ($namespace)
+              data:
+                config.yaml: |
+                  label_max_len: 300
+
+    - name: Install-plugin
+      use:
+        template: ../../common/_step_templates/apply-assert-plugin.yaml
+        with:
+          bindings:
+            - name: plugin_oci_repo
+              value: falco-test/plugin-container
+            - name: plugin_oci_tag
+              value: latest
+            - name: plugin_oci_registry
+              value: registry.oci-registry.svc.cluster.local:5000
+            - name: plugin_plain_http
+              value: true
+            - name: plugin_config
+              value:
+                configMapRef:
+                  name: plugin-cm-invalid-cm
+
+    - name: Assert-init-config-on-filesystem
+      try:
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: FALCO_NAME
+                value: ($falco_name)
+              - name: FILE_PATH
+                value: /etc/falco/config.d/99-03-plugins-config-inline.yaml
+              - name: PLUGIN_NAME
+                value: ($plugin_name)
+              - name: EXPECTED_INIT_CONFIG
+                value: '{"label_max_len": 100}'
+            content: |
+              bash ../../common/scripts/check_plugin_config_on_node.sh
+
+    - name: Update-configmap-to-two-documents
+      try:
+        - apply:
+            resource:
+              apiVersion: v1
+              kind: ConfigMap
+              metadata:
+                name: ($cm_name)
+                namespace: ($namespace)
+              data:
+                initConfig.yaml: |
+                  label_max_len: 200
+                  ---
+                  with_size: false
+
+    - name: Assert-two-documents-rejected
+      try:
+        - assert:
+            resource:
+              apiVersion: artifact.falcosecurity.dev/v1alpha1
+              kind: Plugin
+              metadata:
+                name: ($plugin_name)
+                namespace: ($namespace)
+              status:
+                (conditions[?type == 'ResolvedRefs']):
+                  - status: 'True'
+                (conditions[?type == 'ConfigProgrammed']):
+                  - status: 'False'
+                    reason: ConfigProgramFailed
+                    (contains(message, 'more than one YAML document')): true
+                (conditions[?type == 'Programmed']):
+                  - status: 'False'
+        - assert:
+            resource:
+              apiVersion: artifact.falcosecurity.dev/v1alpha1
+              kind: ArtifactNode
+              metadata:
+                namespace: ($namespace)
+              status:
+                (artifacts[?kind == 'Plugin' && name == $plugin_name]):
+                  - (conditions[?type == 'ResolvedRefs']):
+                      - status: 'True'
+                    (conditions[?type == 'ConfigProgrammed']):
+                      - status: 'False'
+                        reason: ConfigProgramFailed
+                    (conditions[?type == 'Programmed']):
+                      - status: 'False'
+
+    - name: Assert-init-config-kept-after-two-documents
+      try:
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: FALCO_NAME
+                value: ($falco_name)
+              - name: FILE_PATH
+                value: /etc/falco/config.d/99-03-plugins-config-inline.yaml
+              - name: PLUGIN_NAME
+                value: ($plugin_name)
+              - name: EXPECTED_INIT_CONFIG
+                value: '{"label_max_len": 100}'
+            content: |
+              bash ../../common/scripts/check_plugin_config_on_node.sh
+
+    - name: Update-configmap-to-invalid-yaml
+      try:
+        - apply:
+            resource:
+              apiVersion: v1
+              kind: ConfigMap
+              metadata:
+                name: ($cm_name)
+                namespace: ($namespace)
+              data:
+                initConfig.yaml: |
+                  label_max_len: [200
+
+    - name: Assert-invalid-yaml-rejected
+      try:
+        - assert:
+            resource:
+              apiVersion: artifact.falcosecurity.dev/v1alpha1
+              kind: Plugin
+              metadata:
+                name: ($plugin_name)
+                namespace: ($namespace)
+              status:
+                (conditions[?type == 'ResolvedRefs']):
+                  - status: 'True'
+                (conditions[?type == 'ConfigProgrammed']):
+                  - status: 'False'
+                    reason: ConfigProgramFailed
+                    (contains(message, 'did not find expected')): true
+                (conditions[?type == 'Programmed']):
+                  - status: 'False'
+        - assert:
+            resource:
+              apiVersion: artifact.falcosecurity.dev/v1alpha1
+              kind: ArtifactNode
+              metadata:
+                namespace: ($namespace)
+              status:
+                (artifacts[?kind == 'Plugin' && name == $plugin_name]):
+                  - (conditions[?type == 'ResolvedRefs']):
+                      - status: 'True'
+                    (conditions[?type == 'ConfigProgrammed']):
+                      - status: 'False'
+                        reason: ConfigProgramFailed
+                    (conditions[?type == 'Programmed']):
+                      - status: 'False'
+
+    - name: Assert-init-config-kept-after-invalid-yaml
+      try:
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: FALCO_NAME
+                value: ($falco_name)
+              - name: FILE_PATH
+                value: /etc/falco/config.d/99-03-plugins-config-inline.yaml
+              - name: PLUGIN_NAME
+                value: ($plugin_name)
+              - name: EXPECTED_INIT_CONFIG
+                value: '{"label_max_len": 100}'
+            content: |
+              bash ../../common/scripts/check_plugin_config_on_node.sh
+
+    - name: Reference-the-configmap-without-the-key
+      try:
+        - patch:
+            resource:
+              apiVersion: artifact.falcosecurity.dev/v1alpha1
+              kind: Plugin
+              metadata:
+                name: ($plugin_name)
+                namespace: ($namespace)
+              spec:
+                config:
+                  configMapRef:
+                    name: plugin-cm-invalid-no-key-cm
+
+    - name: Assert-missing-key-rejected
+      try:
+        - assert:
+            resource:
+              apiVersion: artifact.falcosecurity.dev/v1alpha1
+              kind: Plugin
+              metadata:
+                name: ($plugin_name)
+                namespace: ($namespace)
+              status:
+                (conditions[?type == 'ResolvedRefs']):
+                  - status: 'True'
+                (conditions[?type == 'ConfigProgrammed']):
+                  - status: 'False'
+                    reason: ConfigProgramFailed
+                    (contains(message, 'missing expected key')): true
+                (conditions[?type == 'Programmed']):
+                  - status: 'False'
+        - assert:
+            resource:
+              apiVersion: artifact.falcosecurity.dev/v1alpha1
+              kind: ArtifactNode
+              metadata:
+                namespace: ($namespace)
+              status:
+                (artifacts[?kind == 'Plugin' && name == $plugin_name]):
+                  - (conditions[?type == 'ResolvedRefs']):
+                      - status: 'True'
+                    (conditions[?type == 'ConfigProgrammed']):
+                      - status: 'False'
+                        reason: ConfigProgramFailed
+                    (conditions[?type == 'Programmed']):
+                      - status: 'False'
+
+    - name: Assert-binary-kept
+      use:
+        template: ../../common/_step_templates/assert-file-on-node.yaml
+        with:
+          bindings:
+            - name: dir
+              value: /usr/share/falco/plugins
+            - name: expected_file
+              value: (join('', [$plugin_name, '.so']))
+            - name: should_exist
+              value: "true"
+
+    - name: Assert-init-config-kept-after-missing-key
+      try:
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: FALCO_NAME
+                value: ($falco_name)
+              - name: FILE_PATH
+                value: /etc/falco/config.d/99-03-plugins-config-inline.yaml
+              - name: PLUGIN_NAME
+                value: ($plugin_name)
+              - name: EXPECTED_INIT_CONFIG
+                value: '{"label_max_len": 100}'
+            content: |
+              bash ../../common/scripts/check_plugin_config_on_node.sh
+
+    - name: Correct-the-configmap
+      try:
+        - apply:
+            resource:
+              apiVersion: v1
+              kind: ConfigMap
+              metadata:
+                name: ($cm_name)
+                namespace: ($namespace)
+              data:
+                initConfig.yaml: |
+                  label_max_len: 200
+
+    - name: Reference-the-corrected-configmap
+      try:
+        - patch:
+            resource:
+              apiVersion: artifact.falcosecurity.dev/v1alpha1
+              kind: Plugin
+              metadata:
+                name: ($plugin_name)
+                namespace: ($namespace)
+              spec:
+                config:
+                  configMapRef:
+                    name: plugin-cm-invalid-cm
+
+    - name: Assert-programmed-again
+      try:
+        - assert:
+            resource:
+              apiVersion: artifact.falcosecurity.dev/v1alpha1
+              kind: Plugin
+              metadata:
+                name: ($plugin_name)
+                namespace: ($namespace)
+              status:
+                (conditions[?type == 'ResolvedRefs']):
+                  - status: 'True'
+                (conditions[?type == 'ConfigProgrammed']):
+                  - status: 'True'
+                (conditions[?type == 'Programmed']):
+                  - status: 'True'
+        - assert:
+            resource:
+              apiVersion: artifact.falcosecurity.dev/v1alpha1
+              kind: ArtifactNode
+              metadata:
+                namespace: ($namespace)
+              status:
+                (artifacts[?kind == 'Plugin' && name == $plugin_name]):
+                  - (conditions[?type == 'ResolvedRefs']):
+                      - status: 'True'
+                    (conditions[?type == 'ConfigProgrammed']):
+                      - status: 'True'
+                    (conditions[?type == 'Programmed']):
+                      - status: 'True'
+
+    - name: Assert-corrected-init-config-on-filesystem
+      try:
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: FALCO_NAME
+                value: ($falco_name)
+              - name: FILE_PATH
+                value: /etc/falco/config.d/99-03-plugins-config-inline.yaml
+              - name: PLUGIN_NAME
+                value: ($plugin_name)
+              - name: EXPECTED_INIT_CONFIG
+                value: '{"label_max_len": 200}'
+            content: |
+              bash ../../common/scripts/check_plugin_config_on_node.sh
+
+  catch:
+    - description: Capture debug snapshot on failure
+      script:
+        env:
+          - name: TEST_NAME
+            value: ($test_name)
+          - name: NAMESPACE
+            value: ($namespace)
+          - name: OPERATOR_NAMESPACE
+            value: falco-operator
+        content: |
+          bash ../../common/scripts/debug_snapshot.sh

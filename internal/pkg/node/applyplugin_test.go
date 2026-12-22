@@ -23,7 +23,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
-	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -269,8 +268,6 @@ func TestNode_ApplyPlugin_InitConfigFromConfigMapFailures(t *testing.T) {
 	tests := []struct {
 		name      string
 		configMap *corev1.ConfigMap
-		// inline, when set, is also the Plugin's spec.config.initConfig.
-		inline *apiextensionsv1.JSON
 		// wantResolvedRefs is the ResolvedRefs status the apply leaves.
 		wantResolvedRefs metav1.ConditionStatus
 		// wantConfigProgrammedMessage, when set, is a part of the message of ConfigProgrammed=False.
@@ -296,11 +293,16 @@ func TestNode_ApplyPlugin_InitConfigFromConfigMapFailures(t *testing.T) {
 			wantConfigProgrammedMessage: `parse key "initConfig.yaml"`,
 		},
 		{
-			name:                        "init config set inline as well",
-			configMap:                   initConfigMap("container-init", "label_max_len: 100\n"),
-			inline:                      &apiextensionsv1.JSON{Raw: []byte(`{"label_max_len":200}`)},
+			name:                        "init config of more than one document",
+			configMap:                   initConfigMap("container-init", "label_max_len: 100\n---\nwith_size: false\n"),
 			wantResolvedRefs:            metav1.ConditionTrue,
-			wantConfigProgrammedMessage: "spec.config.initConfig and spec.config.configMapRef are mutually exclusive",
+			wantConfigProgrammedMessage: "more than one YAML document",
+		},
+		{
+			name:                        "init config with a duplicate key",
+			configMap:                   initConfigMap("container-init", "label_max_len: 100\nlabel_max_len: 200\n"),
+			wantResolvedRefs:            metav1.ConditionTrue,
+			wantConfigProgrammedMessage: `line 2: duplicate key "label_max_len"`,
 		},
 	}
 	for _, tt := range tests {
@@ -313,7 +315,6 @@ func TestNode_ApplyPlugin_InitConfigFromConfigMapFailures(t *testing.T) {
 				compatfake.NewMockVersionsFetcher(nil), objs...)
 			status := &artifactv1alpha1.NodeArtifactStatus{}
 			plugin := pluginWithInitConfigFrom("container", "container-init")
-			plugin.Spec.Config.InitConfig = tt.inline
 
 			err := m.ApplyArtifact(t.Context(), plugin, status)
 
@@ -330,6 +331,120 @@ func TestNode_ApplyPlugin_InitConfigFromConfigMapFailures(t *testing.T) {
 			}
 			assert.Nil(t, findPluginConfig(m.pluginsConfig.Configs, "container"),
 				"no entry is written without the init config the Plugin asks for")
+			assert.Empty(t, m.GetInstalled(artifact.RefOf(artifact.KindPlugin, plugin)), "no binary is written either")
 		})
 	}
+}
+
+// installWithInitConfigFrom installs a Plugin whose init config is read from configMap, and returns what a later
+// apply of it starts from.
+func installWithInitConfigFrom(t *testing.T, configMap *corev1.ConfigMap) (
+	*Node, *artifact.LocalStore, *artifactv1alpha1.Plugin, *artifactv1alpha1.NodeArtifactStatus,
+) {
+	t.Helper()
+	store := &artifact.LocalStore{FS: fsfake.NewMockFileSystem(), Dirs: artifact.DefaultArtifactDirs()}
+	m := newTestNodeOver(store, compatfake.NewMockVersionsFetcher(nil), configMap)
+	plugin := pluginWithInitConfigFrom("container", configMap.Name)
+	plugin.Generation = 1
+	status := &artifactv1alpha1.NodeArtifactStatus{}
+	require.NoError(t, m.ApplyArtifact(t.Context(), plugin, status))
+	return m, store, plugin, status
+}
+
+// A Plugin update whose ConfigMap cannot be used changes nothing on the node: neither the binary nor the entry.
+func TestNode_ApplyPlugin_UnusableConfigMapKeepsTheInstalledPlugin(t *testing.T) {
+	wrongKey := initConfigMap("updated", "")
+	wrongKey.Data = map[string]string{commonv1alpha1.ConfigMapConfigKey: "label_max_len: 200\n"}
+	tests := []struct {
+		name string
+		// updated is the ConfigMap the update references; nil when it does not exist.
+		updated       *corev1.ConfigMap
+		wantCondition commonv1alpha1.ConditionType
+		wantReason    string
+	}{
+		{
+			name:          "missing ConfigMap",
+			wantCondition: commonv1alpha1.ConditionResolvedRefs, wantReason: artifact.ReasonReferenceResolutionFailed,
+		},
+		{
+			name: "missing key", updated: wrongKey,
+			wantCondition: commonv1alpha1.ConditionConfigProgrammed, wantReason: artifact.ReasonConfigProgramFailed,
+		},
+		{
+			name: "invalid YAML", updated: initConfigMap("updated", "label_max_len: [200\n"),
+			wantCondition: commonv1alpha1.ConditionConfigProgrammed, wantReason: artifact.ReasonConfigProgramFailed,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			m, store, plugin, status := installWithInitConfigFrom(t, initConfigMap("container-init", "label_max_len: 100\n"))
+			before, err := store.Read(ctx, pluginsConfigFileOf(m).Path)
+			require.NoError(t, err)
+			if tt.updated != nil {
+				require.NoError(t, m.cl.Create(ctx, tt.updated.DeepCopy()))
+			}
+			plugin = withBinary(plugin, "new-binary")
+			plugin.Generation = 2
+			plugin.Spec.Config.ConfigMapRef.Name = "updated"
+
+			require.Error(t, m.ApplyArtifact(ctx, plugin, status))
+
+			testutil.RequireCondition(t, status.Conditions, tt.wantCondition.String(), metav1.ConditionFalse, tt.wantReason)
+			installed := m.FindInstalled(artifact.RefOf(artifact.KindPlugin, plugin), artifact.MediumOCI)
+			require.NotNil(t, installed)
+			binary, err := store.Read(ctx, installed.Path)
+			require.NoError(t, err)
+			assert.Equal(t, "binary", string(binary), "the new binary is not installed without its init config")
+			after, err := store.Read(ctx, pluginsConfigFileOf(m).Path)
+			require.NoError(t, err)
+			assert.Equal(t, string(before), string(after))
+		})
+	}
+}
+
+// A Plugin whose OCI artifact is withdrawn needs no init config: it is removed whether or not its ConfigMap exists,
+// and no condition is left that would report it programmed.
+func TestNode_ApplyPlugin_WithdrawnOCIArtifactIgnoresTheConfigMap(t *testing.T) {
+	for _, exists := range []bool{true, false} {
+		t.Run(map[bool]string{true: "existing ConfigMap", false: "missing ConfigMap"}[exists], func(t *testing.T) {
+			configMap := initConfigMap("container-init", "label_max_len: 100\n")
+			m, _, plugin, status := installWithInitConfigFrom(t, configMap)
+			if !exists {
+				require.NoError(t, m.cl.Delete(t.Context(), configMap))
+			}
+			plugin.Generation = 2
+			plugin.Spec.OCIArtifact = nil
+
+			require.NoError(t, m.ApplyArtifact(t.Context(), plugin, status))
+
+			assert.Empty(t, status.Conditions)
+			assert.Empty(t, m.GetInstalled(artifact.RefOf(artifact.KindPlugin, plugin)))
+			assert.Nil(t, findPluginConfig(m.pluginsConfig.Configs, "container"))
+			assert.NotContains(t, m.pluginsConfig.LoadPlugins, "container")
+		})
+	}
+}
+
+// Changing where the init config comes from replaces it, and drops ResolvedRefs once nothing is referenced.
+func TestNode_ApplyPlugin_ChangesTheInitConfigSource(t *testing.T) {
+	ctx := t.Context()
+	m, _, plugin, status := installWithInitConfigFrom(t, initConfigMap("container-init", "label_max_len: 100\n"))
+	require.NoError(t, m.cl.Create(ctx, initConfigMap("other-init", "label_max_len: 200\n")))
+
+	plugin.Spec.Config.ConfigMapRef.Name = "other-init"
+	require.NoError(t, m.ApplyArtifact(ctx, plugin, status))
+	entry := findPluginConfig(m.pluginsConfig.Configs, "container")
+	require.NotNil(t, entry)
+	require.NotNil(t, entry.InitConfig)
+	assert.JSONEq(t, `{"label_max_len":200}`, string(entry.InitConfig.Raw))
+
+	plugin.Spec.Config.ConfigMapRef = nil
+	require.NoError(t, m.ApplyArtifact(ctx, plugin, status))
+	entry = findPluginConfig(m.pluginsConfig.Configs, "container")
+	require.NotNil(t, entry)
+	assert.Nil(t, entry.InitConfig)
+	assert.Nil(t, apimeta.FindStatusCondition(status.Conditions, commonv1alpha1.ConditionResolvedRefs.String()))
+	testutil.RequireCondition(t, status.Conditions, commonv1alpha1.ConditionConfigProgrammed.String(),
+		metav1.ConditionTrue, artifact.ReasonConfigProgrammed)
 }

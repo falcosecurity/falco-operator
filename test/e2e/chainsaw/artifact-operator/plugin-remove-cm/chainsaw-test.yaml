@@ -1,0 +1,202 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: plugin-remove-cm
+spec:
+  description: |
+    Validates that removing spec.config.configMapRef from an installed Plugin removes its init config and the
+    ResolvedRefs condition, releases the ConfigMap, and keeps the plugin installed. An inline
+    spec.config.initConfig can then take its place.
+
+  bindings:
+    - name: falco_name
+      value: falco-plugin-remove-cm-test
+    - name: plugin_name
+      value: container
+    - name: cm_name
+      value: plugin-remove-cm-cm
+    - name: test_name
+      value: plugin-remove-cm
+
+  steps:
+    - name: Create-falco
+      use:
+        template: ../../common/_step_templates/apply-assert-falco.yaml
+        with:
+          bindings:
+            - name: falco_type
+              value: DaemonSet
+
+    - name: Create-configmap
+      try:
+        - apply:
+            resource:
+              apiVersion: v1
+              kind: ConfigMap
+              metadata:
+                name: ($cm_name)
+                namespace: ($namespace)
+              data:
+                initConfig.yaml: |
+                  label_max_len: 100
+
+    - name: Install-plugin
+      use:
+        template: ../../common/_step_templates/apply-assert-plugin.yaml
+        with:
+          bindings:
+            - name: plugin_oci_repo
+              value: falco-test/plugin-container
+            - name: plugin_oci_tag
+              value: latest
+            - name: plugin_oci_registry
+              value: registry.oci-registry.svc.cluster.local:5000
+            - name: plugin_plain_http
+              value: true
+            - name: plugin_config
+              value:
+                configMapRef:
+                  name: plugin-remove-cm-cm
+
+    - name: Assert-init-config-on-filesystem
+      try:
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: FALCO_NAME
+                value: ($falco_name)
+              - name: FILE_PATH
+                value: /etc/falco/config.d/99-03-plugins-config-inline.yaml
+              - name: PLUGIN_NAME
+                value: ($plugin_name)
+              - name: EXPECTED_INIT_CONFIG
+                value: '{"label_max_len": 100}'
+            content: |
+              bash ../../common/scripts/check_plugin_config_on_node.sh
+
+    - name: Remove-configMapRef
+      try:
+        - patch:
+            resource:
+              apiVersion: artifact.falcosecurity.dev/v1alpha1
+              kind: Plugin
+              metadata:
+                name: ($plugin_name)
+                namespace: ($namespace)
+              spec:
+                config:
+                  configMapRef: null
+
+    - name: Assert-no-init-config-on-filesystem
+      try:
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: FALCO_NAME
+                value: ($falco_name)
+              - name: FILE_PATH
+                value: /etc/falco/config.d/99-03-plugins-config-inline.yaml
+              - name: PLUGIN_NAME
+                value: ($plugin_name)
+              - name: EXPECTED_INIT_CONFIG
+                value: '{}'
+            content: |
+              bash ../../common/scripts/check_plugin_config_on_node.sh
+
+    - name: Assert-reference-condition-removed
+      try:
+        - assert:
+            resource:
+              apiVersion: artifact.falcosecurity.dev/v1alpha1
+              kind: Plugin
+              metadata:
+                name: ($plugin_name)
+                namespace: ($namespace)
+              status:
+                (length(conditions[?type == 'ResolvedRefs'] || `[]`)): 0
+                (conditions[?type == 'ConfigProgrammed']):
+                  - status: 'True'
+                (conditions[?type == 'Programmed']):
+                  - status: 'True'
+        - assert:
+            resource:
+              apiVersion: artifact.falcosecurity.dev/v1alpha1
+              kind: ArtifactNode
+              metadata:
+                namespace: ($namespace)
+              status:
+                (artifacts[?kind == 'Plugin' && name == $plugin_name]):
+                  - (length(conditions[?type == 'ResolvedRefs'] || `[]`)): 0
+                    (conditions[?type == 'ConfigProgrammed']):
+                      - status: 'True'
+                    (conditions[?type == 'Programmed']):
+                      - status: 'True'
+
+    - name: Assert-configmap-released
+      try:
+        - assert:
+            resource:
+              apiVersion: v1
+              kind: ConfigMap
+              metadata:
+                name: ($cm_name)
+                namespace: ($namespace)
+                (contains(finalizers || `[]`, 'artifact.falcosecurity.dev/configmap-in-use')): false
+
+    - name: Assert-binary-kept
+      use:
+        template: ../../common/_step_templates/assert-file-on-node.yaml
+        with:
+          bindings:
+            - name: dir
+              value: /usr/share/falco/plugins
+            - name: expected_file
+              value: (join('', [$plugin_name, '.so']))
+            - name: should_exist
+              value: "true"
+
+    - name: Set-inline-init-config
+      try:
+        - patch:
+            resource:
+              apiVersion: artifact.falcosecurity.dev/v1alpha1
+              kind: Plugin
+              metadata:
+                name: ($plugin_name)
+                namespace: ($namespace)
+              spec:
+                config:
+                  initConfig:
+                    label_max_len: 200
+
+    - name: Assert-inline-init-config-on-filesystem
+      try:
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: FALCO_NAME
+                value: ($falco_name)
+              - name: FILE_PATH
+                value: /etc/falco/config.d/99-03-plugins-config-inline.yaml
+              - name: PLUGIN_NAME
+                value: ($plugin_name)
+              - name: EXPECTED_INIT_CONFIG
+                value: '{"label_max_len": 200}'
+            content: |
+              bash ../../common/scripts/check_plugin_config_on_node.sh
+
+  catch:
+    - description: Capture debug snapshot on failure
+      script:
+        env:
+          - name: TEST_NAME
+            value: ($test_name)
+          - name: NAMESPACE
+            value: ($namespace)
+          - name: OPERATOR_NAMESPACE
+            value: falco-operator
+        content: |
+          bash ../../common/scripts/debug_snapshot.sh

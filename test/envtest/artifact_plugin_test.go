@@ -24,6 +24,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/events"
@@ -165,6 +166,18 @@ func TestIntegration_Plugin_TheWatchesDriveTheReconciler(t *testing.T) {
 	require.Eventually(t, func() bool { return strings.Contains(pluginsConfig(), "label_max_len: 200") },
 		15*time.Second, 50*time.Millisecond, "a change of the ConfigMap reaches the plugin configuration")
 
+	// The OCI artifact is withdrawn while the ConfigMap is still referenced: nothing is installed, and it says so.
+	require.NoError(t, k8sClient.Get(ctx, client.ObjectKeyFromObject(mapped), mapped))
+	mapped.Spec.OCIArtifact = nil
+	require.NoError(t, k8sClient.Update(ctx, mapped))
+	mapped.Status.ObservedGeneration = mapped.Generation
+	require.NoError(t, k8sClient.Status().Update(ctx, mapped))
+	testutil.RequirePublishedWhere(t, k8sClient, "Plugin", mapped.Name, func(e artifactv1alpha1.NodeArtifactStatus) bool {
+		return apimeta.IsStatusConditionFalse(e.Conditions, commonv1alpha1.ConditionProgrammed.String()) &&
+			apimeta.FindStatusCondition(e.Conditions, commonv1alpha1.ConditionResolvedRefs.String()) == nil
+	})
+	require.NotContains(t, pluginsConfig(), "label_max_len")
+
 	// Falco's versions changed: what the node assigns is reconciled again.
 	select {
 	case versions <- event.GenericEvent{Object: p}:
@@ -191,4 +204,75 @@ func TestIntegration_Plugin_TheWatchesDriveTheReconciler(t *testing.T) {
 	require.NoError(t, k8sClient.Update(ctx, latest))
 	require.Eventually(t, func() bool { return !reported(p.Name) && !reported(mapped.Name) }, 15*time.Second, 50*time.Millisecond,
 		"what the ArtifactNode stops listing is withdrawn")
+}
+
+// The API server rejects a Plugin that sets both sources of its init config, whatever the type of the inline one.
+func TestIntegration_Plugin_InitConfigSourcesAreExclusive(t *testing.T) {
+	ref := &commonv1alpha1.ConfigMapRef{Name: "init"}
+	tests := []struct {
+		name    string
+		config  *artifactv1alpha1.PluginConfig
+		wantErr bool
+	}{
+		{name: "neither", config: &artifactv1alpha1.PluginConfig{Name: "p"}},
+		{name: "inline object", config: &artifactv1alpha1.PluginConfig{InitConfig: &apiextensionsv1.JSON{Raw: []byte(`{"a":1}`)}}},
+		{name: "inline string", config: &artifactv1alpha1.PluginConfig{InitConfig: &apiextensionsv1.JSON{Raw: []byte(`"a"`)}}},
+		{name: "ConfigMap", config: &artifactv1alpha1.PluginConfig{ConfigMapRef: ref}},
+		{
+			name:    "inline object and ConfigMap",
+			config:  &artifactv1alpha1.PluginConfig{InitConfig: &apiextensionsv1.JSON{Raw: []byte(`{"a":1}`)}, ConfigMapRef: ref},
+			wantErr: true,
+		},
+		{
+			name:    "inline string and ConfigMap",
+			config:  &artifactv1alpha1.PluginConfig{InitConfig: &apiextensionsv1.JSON{Raw: []byte(`"a"`)}, ConfigMapRef: ref},
+			wantErr: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := k8sClient.Create(t.Context(), &artifactv1alpha1.Plugin{
+				ObjectMeta: metav1.ObjectMeta{Name: "init-config-sources", Namespace: testutil.TestNamespace},
+				Spec:       artifactv1alpha1.PluginSpec{Config: tt.config},
+			}, client.DryRunAll)
+			if tt.wantErr {
+				require.ErrorContains(t, err, "initConfig and configMapRef are mutually exclusive")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+// An error too long for a condition is cut, so that the API server still accepts the status, which every artifact of the
+// node shares.
+func TestIntegration_Plugin_ALongErrorDoesNotBlockTheNodeStatus(t *testing.T) {
+	ctx := context.Background() // t.Context() ends before the cleanups that use it run
+	const name = "long-error"
+	n := newTestNode(t)
+	create(t, ctx, &artifactv1alpha1.ArtifactNode{
+		ObjectMeta: metav1.ObjectMeta{Name: testutil.TestNodeName, Namespace: testutil.TestNamespace},
+		Spec:       artifactv1alpha1.ArtifactNodeSpec{NodeName: testutil.TestNodeName},
+	})
+	// The error names the duplicate key. Only an explicit key ("? ") can be this long.
+	entry := "? " + strings.Repeat("k", 40000) + "\n: 1\n"
+	create(t, ctx, &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testutil.TestNamespace},
+		Data:       map[string]string{commonv1alpha1.ConfigMapPluginInitConfigKey: entry + entry},
+	})
+	p := &artifactv1alpha1.Plugin{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testutil.TestNamespace, UID: "long-error-uid"},
+		Spec: artifactv1alpha1.PluginSpec{
+			OCIArtifact: &commonv1alpha1.OCIArtifact{},
+			Config:      &artifactv1alpha1.PluginConfig{ConfigMapRef: &commonv1alpha1.ConfigMapRef{Name: name}},
+		},
+	}
+	status := &artifactv1alpha1.NodeArtifactStatus{}
+
+	require.ErrorContains(t, n.ApplyArtifact(ctx, p, status), "duplicate key")
+	n.PublishStatus(artifact.KindPlugin, p, status)
+
+	testutil.RequirePublishedWhere(t, k8sClient, "Plugin", p.Name, func(e artifactv1alpha1.NodeArtifactStatus) bool {
+		return apimeta.IsStatusConditionFalse(e.Conditions, commonv1alpha1.ConditionConfigProgrammed.String())
+	})
 }

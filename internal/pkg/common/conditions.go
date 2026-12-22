@@ -18,6 +18,7 @@ package common
 
 import (
 	"fmt"
+	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -40,7 +41,20 @@ const (
 	ReasonNoNodesAssigned = "NoNodesAssigned"
 )
 
-// NewCondition creates a new metav1.Condition with the given parameters.
+// maxConditionMessageLength caps the message of a condition, in bytes. The API server rejects a status with a message
+// over 32768 characters.
+const maxConditionMessageLength = 4096
+
+// Truncate returns s cut to at most limit bytes, without splitting a character, and marked as cut.
+func Truncate(s string, limit int) string {
+	const mark = "... (truncated)"
+	if len(s) <= limit {
+		return s
+	}
+	return strings.ToValidUTF8(s[:limit-len(mark)], "") + mark
+}
+
+// NewCondition creates a new metav1.Condition with the given parameters. A message that is too long is truncated.
 func NewCondition(
 	conditionType commonv1alpha1.ConditionType,
 	status metav1.ConditionStatus,
@@ -51,7 +65,7 @@ func NewCondition(
 		Type:               string(conditionType),
 		Status:             status,
 		Reason:             reason,
-		Message:            message,
+		Message:            Truncate(message, maxConditionMessageLength),
 		ObservedGeneration: generation,
 	}
 }

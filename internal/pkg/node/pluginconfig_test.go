@@ -19,16 +19,19 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -670,6 +673,42 @@ func TestInitConfig_MarshalYAML(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPluginsConfig_KeepsInitConfigIntegers(t *testing.T) {
+	config := &pluginsConfig{Configs: []pluginConfig{{
+		Name:       "numbers",
+		InitConfig: &initConfig{JSON: &apiextensionsv1.JSON{Raw: []byte(`{"size":16777216,"id":9007199254740993,"ratio":0.5,"text":"100"}`)}},
+	}}}
+
+	got, err := config.toString()
+
+	require.NoError(t, err)
+	assert.Contains(t, got, "size: 16777216\n")
+	assert.Contains(t, got, "id: 9007199254740993\n")
+	assert.Contains(t, got, "ratio: 0.5\n")
+	assert.Contains(t, got, "text: \"100\"\n")
+}
+
+func TestPluginsConfig_InitConfigRoundTrips(t *testing.T) {
+	raw := "{\"del\":\"a\x7fb\",\"nel\":\"a\u0085b\",\"list\":[1,-2,0.5,18446744073709551615,{\"n\":9007199254740993}],\"none\":null,\"on\":true}"
+	config := &pluginsConfig{Configs: []pluginConfig{{
+		Name: "values", InitConfig: &initConfig{JSON: &apiextensionsv1.JSON{Raw: []byte(raw)}},
+	}}}
+
+	written, err := config.toString()
+	require.NoError(t, err)
+	read := &pluginsConfig{}
+	require.NoError(t, yaml.Unmarshal([]byte(written), read))
+
+	require.Len(t, read.Configs, 1)
+	want, got := json.NewDecoder(strings.NewReader(raw)), json.NewDecoder(bytes.NewReader(read.Configs[0].InitConfig.Raw))
+	want.UseNumber()
+	got.UseNumber()
+	var wantValue, gotValue any
+	require.NoError(t, want.Decode(&wantValue))
+	require.NoError(t, got.Decode(&gotValue))
+	assert.Equal(t, wantValue, gotValue)
 }
 
 func findPluginConfig(configs []pluginConfig, name string) *pluginConfig {

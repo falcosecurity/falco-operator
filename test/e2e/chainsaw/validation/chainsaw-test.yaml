@@ -156,6 +156,40 @@ spec:
               - check:
                   ($error != null): true
 
+    - name: Accept-plugin-init-config-from-configmap
+      try:
+        - create:
+            dryRun: true
+            resource:
+              apiVersion: artifact.falcosecurity.dev/v1alpha1
+              kind: Plugin
+              metadata:
+                name: valid-plugin-init-config-ref
+                namespace: ($namespace)
+              spec:
+                config:
+                  configMapRef:
+                    name: init-config
+
+    - name: Reject-plugin-init-config-inline-and-from-configmap
+      try:
+        - create:
+            resource:
+              apiVersion: artifact.falcosecurity.dev/v1alpha1
+              kind: Plugin
+              metadata:
+                name: invalid-plugin-init-config-sources
+                namespace: ($namespace)
+              spec:
+                config:
+                  initConfig:
+                    label_max_len: 100
+                  configMapRef:
+                    name: init-config
+            expect:
+              - check:
+                  ($error != null): true
+
     - name: Reject-invalid-component-type
       try:
         - create:

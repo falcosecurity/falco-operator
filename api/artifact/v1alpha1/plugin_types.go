@@ -34,6 +34,8 @@ type PluginSpec struct {
 }
 
 // PluginConfig defines the configuration for the plugin.
+// initConfig has no schema, so a rule can only see it through dyn.
+// +kubebuilder:validation:XValidation:rule="!(has(self.configMapRef) && has(dyn(self).initConfig))",message="initConfig and configMapRef are mutually exclusive"
 type PluginConfig struct {
 	// Name is the name of the plugin.
 	// If omitted, the name of the CRD will be used.
@@ -45,8 +47,7 @@ type PluginConfig struct {
 	// Mutually exclusive with ConfigMapRef.
 	InitConfig *apiextensionsv1.JSON `json:"initConfig,omitempty"`
 	// ConfigMapRef specifies a reference to a ConfigMap holding the initialization configuration for the
-	// plugin, as YAML under the key initConfig.yaml. Mutually exclusive with InitConfig: a plugin that sets
-	// both is not programmed.
+	// plugin, as YAML under the key initConfig.yaml. Mutually exclusive with InitConfig.
 	ConfigMapRef *commonv1alpha1.ConfigMapRef `json:"configMapRef,omitempty"`
 	// OpenParams is the open parameters for the plugin.
 	OpenParams string `json:"openParams,omitempty"`
