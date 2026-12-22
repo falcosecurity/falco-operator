@@ -204,9 +204,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (_ ctrl.Re
 		reterr = kerrors.NewAggregate([]error{reterr, computeErr, patchErr})
 	}()
 
-	resolvedImage := instance.ResolveVersion(falco, resources.FalcoDefaults)
 	resourceType := resolveResourceType(falco.Spec.Type)
-	falco.Status.Version = resolvedImage
 	falco.Status.ResourceType = resourceType
 
 	// Ensure the service account is created.
@@ -297,6 +295,10 @@ func (r *Reconciler) ensureDeployment(ctx context.Context, falco *instancev1alph
 			conditionMessage,
 			falco.GetGeneration(),
 		))
+		// Until the workload is applied, the version of the previous one is still the deployed one.
+		if conditionStatus == metav1.ConditionTrue {
+			falco.Status.Version = instance.ResolveVersion(falco, resources.FalcoDefaults)
+		}
 	}()
 
 	resourceType := resolveResourceType(falco.Spec.Type)

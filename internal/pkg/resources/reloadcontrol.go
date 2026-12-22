@@ -30,8 +30,12 @@ const (
 	// artifact-operator containers. Nothing else may live in it.
 	reloadControlDir = "/run/falco"
 	// reloadControlSocket is the path Falco listens on. cmd/artifact/main.go reads it via
-	// FALCO_RELOAD_SOCKET.
+	// ReloadControlSocketEnv.
 	reloadControlSocket = reloadControlDir + "/control.sock"
+
+	// ReloadControlSocketEnv gives the sidecar the path of the socket. Without it the sidecar reloads
+	// Falco with SIGHUP.
+	ReloadControlSocketEnv = "FALCO_RELOAD_SOCKET"
 
 	reloadControlVolumeName        = "falco-reload-control"
 	reloadControlInitContainerName = "reload-control-init"
@@ -84,7 +88,7 @@ func FalcoDefaultsFor(falcoVersion string) *InstanceDefaults {
 	sidecar := &defs.SidecarContainers[0]
 	sidecar.VolumeMounts = append(slices.Clone(sidecar.VolumeMounts),
 		corev1.VolumeMount{Name: reloadControlVolumeName, MountPath: reloadControlDir, ReadOnly: true})
-	sidecar.Env = append(slices.Clone(sidecar.Env), corev1.EnvVar{Name: "FALCO_RELOAD_SOCKET", Value: reloadControlSocket})
+	sidecar.Env = append(slices.Clone(sidecar.Env), corev1.EnvVar{Name: ReloadControlSocketEnv, Value: reloadControlSocket})
 
 	// The init container runs the sidecar's binary. followSidecarImage keeps it on the sidecar's
 	// image when spec.podTemplateSpec sets one.

@@ -9138,7 +9138,9 @@ spec:
                 format: int32
                 type: integer
               version:
-                description: Version is the resolved version of Falco being deployed.
+                description: |-
+                  Version is the resolved version of Falco being deployed. It is updated once the workload is
+                  applied, so while a change is refused it is still the version of the existing workload.
                 type: string
             type: object
         type: object

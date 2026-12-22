@@ -808,14 +808,24 @@ func TestEnsureConfigMapReloadControl(t *testing.T) {
 }
 
 func TestReconcileWorkloadSwitchPreservesPreviousOnInvalidOverlay(t *testing.T) {
-	for _, desiredKind := range []string{resources.ResourceTypeDeployment, resources.ResourceTypeDaemonSet} {
-		t.Run(desiredKind, func(t *testing.T) {
+	overlays := []struct {
+		name, wantErr string
+		podSpec       corev1.PodSpec
+	}{
+		{name: "sidecar among the init containers", wantErr: "must be configured in spec.podTemplateSpec.spec.containers",
+			podSpec: corev1.PodSpec{InitContainers: []corev1.Container{{Name: resources.FalcoDefaults.SidecarContainerName}}}},
+		{name: "hostPID with shareProcessNamespace", wantErr: hostPIDSharingError,
+			podSpec: corev1.PodSpec{HostPID: true, ShareProcessNamespace: new(true)}},
+	}
+	for i := range 2 * len(overlays) {
+		overlay := overlays[i/2]
+		desiredKind := []string{resources.ResourceTypeDeployment, resources.ResourceTypeDaemonSet}[i%2]
+		t.Run(desiredKind+"/"+overlay.name, func(t *testing.T) {
 			scheme := testutil.Scheme(t, instancev1alpha1.AddToScheme)
 			falco := newTestFalcoType(desiredKind)
 			falco.Finalizers = []string{finalizer}
-			falco.Spec.PodTemplateSpec = &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
-				InitContainers: []corev1.Container{{Name: resources.FalcoDefaults.SidecarContainerName}},
-			}}
+			falco.Status.Version = "previous-version"
+			falco.Spec.PodTemplateSpec = &corev1.PodTemplateSpec{Spec: overlay.podSpec}
 			previousKind := resources.ResourceTypeDaemonSet
 			var previous client.Object = builders.NewDaemonSet().WithName(falco.Name).WithNamespace(falco.Namespace).Build()
 			if desiredKind == resources.ResourceTypeDaemonSet {
@@ -832,7 +842,7 @@ func TestReconcileWorkloadSwitchPreservesPreviousOnInvalidOverlay(t *testing.T) 
 			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(falco)}
 
 			_, err := r.Reconcile(t.Context(), req)
-			require.ErrorContains(t, err, "must be configured in spec.podTemplateSpec.spec.containers")
+			require.ErrorContains(t, err, overlay.wantErr)
 			require.NoError(t, cl.Get(t.Context(), req.NamespacedName, previous), "invalid replacement must not delete the running workload")
 			assert.Equal(t, "previous-workload", string(previous.GetUID()))
 			require.NoError(t, cl.Get(t.Context(), req.NamespacedName, configMap))
@@ -840,6 +850,7 @@ func TestReconcileWorkloadSwitchPreservesPreviousOnInvalidOverlay(t *testing.T) 
 			require.NoError(t, cl.Get(t.Context(), req.NamespacedName, falco))
 			testutil.RequireCondition(t, falco.Status.Conditions, commonv1alpha1.ConditionReconciled.String(),
 				metav1.ConditionFalse, instance.ReasonApplyConfigurationError)
+			assert.Equal(t, "previous-version", falco.Status.Version, "the previous workload is the one still deployed")
 
 			falco.Spec.PodTemplateSpec = nil
 			require.NoError(t, cl.Update(t.Context(), falco))
@@ -856,6 +867,7 @@ func TestReconcileWorkloadSwitchPreservesPreviousOnInvalidOverlay(t *testing.T) 
 			require.NoError(t, cl.Get(t.Context(), req.NamespacedName, falco))
 			testutil.RequireCondition(t, falco.Status.Conditions, commonv1alpha1.ConditionReconciled.String(),
 				metav1.ConditionTrue, instance.ReasonResourceCreated)
+			assert.Equal(t, resources.FalcoDefaults.ImageTag, falco.Status.Version)
 		})
 	}
 }
@@ -1031,6 +1043,7 @@ func TestEnsureDeploymentErrors(t *testing.T) {
 			testutil.RequireCondition(t, tt.falco.Status.Conditions,
 				commonv1alpha1.ConditionReconciled.String(),
 				tt.wantConditionStatus, tt.wantConditionReason)
+			assert.Empty(t, tt.falco.Status.Version, "nothing was deployed")
 		})
 	}
 }

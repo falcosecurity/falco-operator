@@ -1,0 +1,132 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: falco-host-pid
+spec:
+  description: |
+    Falco runs in the host PID namespace when spec.podTemplateSpec asks for it, which is what it
+    needs to use BPF iterators: the pod becomes ready, a Config makes every pod report one more
+    reload that Falco applied than before it, and Falco uses the iterators.
+
+    Where the node is itself a container, as with kind, the host PID namespace is not the root one
+    and Falco keeps iterators off. The check then asserts that instead.
+
+  bindings:
+    - name: falco_name
+      value: falco-host-pid-test
+    - name: test_name
+      value: falco-host-pid
+    - name: config_name
+      value: falco-host-pid-config
+
+  steps:
+    - name: Create-falco
+      try:
+        - apply:
+            resource:
+              apiVersion: instance.falcosecurity.dev/v1alpha1
+              kind: Falco
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              spec:
+                type: DaemonSet
+                podTemplateSpec:
+                  spec:
+                    hostPID: true
+                    containers:
+                      - name: falco
+                        tty: true
+                      - name: artifact-operator
+                        image: (env('CHAINSAW_ARTIFACT_OPERATOR_IMAGE'))
+                        imagePullPolicy: Never
+
+    - name: Assert-host-pid-on-daemonset
+      try:
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: DaemonSet
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              spec:
+                template:
+                  spec:
+                    hostPID: true
+                    (shareProcessNamespace == null): true
+
+    - name: Wait-for-falco-pods-ready
+      use:
+        template: ../../common/_step_templates/wait-falco-pod-ready.yaml
+
+    - name: Wait-for-the-startup-reload
+      try:
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: CONTAINER
+                value: artifact-operator
+              - name: PATTERN
+                value: Falco applied the reload
+              - name: MIN_COUNT
+                value: "1"
+            content: |
+              bash ../../common/scripts/wait_log_on_every_pod.sh
+            check:
+              (to_string(json_parse($stdout).status) == 'success'): true
+
+    - name: Apply-config-to-force-a-reload
+      use:
+        template: ../../common/_step_templates/apply-assert-config.yaml
+        with:
+          bindings:
+            - name: config_spec
+              value:
+                config:
+                  log_level: info
+
+    - name: Assert-falco-applied-the-reload-for-the-config
+      try:
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: CONTAINER
+                value: artifact-operator
+              - name: PATTERN
+                value: Falco applied the reload
+              - name: MIN_COUNT
+                value: "2"
+            content: |
+              bash ../../common/scripts/wait_log_on_every_pod.sh
+            check:
+              (to_string(json_parse($stdout).status) == 'success'): true
+
+    - name: Assert-iterators-are-on-only-in-the-root-pid-namespace
+      description: |
+        With kind, as in CI, this shows that iterators are off. Run the test on a cluster whose
+        nodes are not containers, such as minikube with a VM driver, to see them on.
+      try:
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+            content: |
+              bash ../../common/scripts/check_falco_iterators.sh
+            check:
+              (to_string(json_parse($stdout).status) == 'success'): true
+
+  catch:
+    - description: Capture debug snapshot on failure
+      script:
+        env:
+          - name: TEST_NAME
+            value: ($test_name)
+          - name: NAMESPACE
+            value: ($namespace)
+          - name: OPERATOR_NAMESPACE
+            value: falco-operator
+        content: |
+          bash ../../common/scripts/debug_snapshot.sh
