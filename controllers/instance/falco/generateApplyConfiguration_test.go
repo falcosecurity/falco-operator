@@ -157,7 +157,6 @@ func TestGenerateApplyConfiguration(t *testing.T) {
 		wantReplicas        int64
 		wantStrategyType    string
 		wantUpdateStrategy  string
-		wantVolumeMinCount  int
 		wantErr             string
 	}{
 		{
@@ -172,7 +171,6 @@ func TestGenerateApplyConfiguration(t *testing.T) {
 				"app.kubernetes.io/instance": "test-f",
 			},
 			wantUpdateStrategy: string(appsv1.RollingUpdateDaemonSetStrategyType),
-			wantVolumeMinCount: len(falcoDefs.Volumes),
 		},
 		{
 			name: "Deployment type produces Deployment kind",
@@ -189,9 +187,8 @@ func TestGenerateApplyConfiguration(t *testing.T) {
 				"app.kubernetes.io/name":     "test-f",
 				"app.kubernetes.io/instance": "test-f",
 			},
-			wantReplicas:       1,
-			wantStrategyType:   string(appsv1.RollingUpdateDeploymentStrategyType),
-			wantVolumeMinCount: len(falcoDefs.Volumes),
+			wantReplicas:     1,
+			wantStrategyType: string(appsv1.RollingUpdateDeploymentStrategyType),
 		},
 		{
 			name: "custom version overrides container image",
@@ -210,9 +207,8 @@ func TestGenerateApplyConfiguration(t *testing.T) {
 				"app.kubernetes.io/name":     "test-f",
 				"app.kubernetes.io/instance": "test-f",
 			},
-			wantReplicas:       1,
-			wantStrategyType:   string(appsv1.RollingUpdateDeploymentStrategyType),
-			wantVolumeMinCount: len(falcoDefs.Volumes),
+			wantReplicas:     1,
+			wantStrategyType: string(appsv1.RollingUpdateDeploymentStrategyType),
 		},
 		{
 			name: "custom replicas are propagated in Deployment",
@@ -231,9 +227,8 @@ func TestGenerateApplyConfiguration(t *testing.T) {
 				"app.kubernetes.io/name":     "test-f",
 				"app.kubernetes.io/instance": "test-f",
 			},
-			wantReplicas:       3,
-			wantStrategyType:   string(appsv1.RollingUpdateDeploymentStrategyType),
-			wantVolumeMinCount: len(falcoDefs.Volumes),
+			wantReplicas:     3,
+			wantStrategyType: string(appsv1.RollingUpdateDeploymentStrategyType),
 		},
 		{
 			name: "Recreate strategy overrides default RollingUpdate",
@@ -252,9 +247,8 @@ func TestGenerateApplyConfiguration(t *testing.T) {
 				"app.kubernetes.io/name":     "test-f",
 				"app.kubernetes.io/instance": "test-f",
 			},
-			wantReplicas:       1,
-			wantStrategyType:   string(appsv1.RecreateDeploymentStrategyType),
-			wantVolumeMinCount: len(falcoDefs.Volumes),
+			wantReplicas:     1,
+			wantStrategyType: string(appsv1.RecreateDeploymentStrategyType),
 		},
 		{
 			name: "OnDelete updateStrategy overrides default RollingUpdate for DaemonSet",
@@ -273,7 +267,6 @@ func TestGenerateApplyConfiguration(t *testing.T) {
 				"app.kubernetes.io/instance": "test-f",
 			},
 			wantUpdateStrategy: string(appsv1.OnDeleteDaemonSetStrategyType),
-			wantVolumeMinCount: len(falcoDefs.Volumes),
 		},
 		{
 			name: "CR labels propagate to pod template",
@@ -294,7 +287,6 @@ func TestGenerateApplyConfiguration(t *testing.T) {
 				"env":                        "prod",
 			},
 			wantUpdateStrategy: string(appsv1.RollingUpdateDaemonSetStrategyType),
-			wantVolumeMinCount: len(falcoDefs.Volumes),
 		},
 		{
 			name: "custom PodTemplateSpec merges with base preserving probes and volumes",
@@ -317,9 +309,8 @@ func TestGenerateApplyConfiguration(t *testing.T) {
 				"app.kubernetes.io/name":     "test-f",
 				"app.kubernetes.io/instance": "test-f",
 			},
-			wantReplicas:       1,
-			wantStrategyType:   string(appsv1.RollingUpdateDeploymentStrategyType),
-			wantVolumeMinCount: len(falcoDefs.Volumes),
+			wantReplicas:     1,
+			wantStrategyType: string(appsv1.RollingUpdateDeploymentStrategyType),
 		},
 		{
 			name: "version is ignored when PodTemplateSpec provides main container",
@@ -343,9 +334,8 @@ func TestGenerateApplyConfiguration(t *testing.T) {
 				"app.kubernetes.io/name":     "test-f",
 				"app.kubernetes.io/instance": "test-f",
 			},
-			wantReplicas:       1,
-			wantStrategyType:   string(appsv1.RollingUpdateDeploymentStrategyType),
-			wantVolumeMinCount: len(falcoDefs.Volumes),
+			wantReplicas:     1,
+			wantStrategyType: string(appsv1.RollingUpdateDeploymentStrategyType),
 		},
 		{
 			name: "version applies when PodTemplateSpec has only pod-level fields",
@@ -369,9 +359,8 @@ func TestGenerateApplyConfiguration(t *testing.T) {
 				"app.kubernetes.io/name":     "test-f",
 				"app.kubernetes.io/instance": "test-f",
 			},
-			wantReplicas:       1,
-			wantStrategyType:   string(appsv1.RollingUpdateDeploymentStrategyType),
-			wantVolumeMinCount: len(falcoDefs.Volumes),
+			wantReplicas:     1,
+			wantStrategyType: string(appsv1.RollingUpdateDeploymentStrategyType),
 		},
 		{
 			name: "version applies when PodTemplateSpec has only a sidecar container",
@@ -395,9 +384,8 @@ func TestGenerateApplyConfiguration(t *testing.T) {
 				"app.kubernetes.io/name":     "test-f",
 				"app.kubernetes.io/instance": "test-f",
 			},
-			wantReplicas:       1,
-			wantStrategyType:   string(appsv1.RollingUpdateDeploymentStrategyType),
-			wantVolumeMinCount: len(falcoDefs.Volumes),
+			wantReplicas:     1,
+			wantStrategyType: string(appsv1.RollingUpdateDeploymentStrategyType),
 		},
 		{
 			name: "invalid type returns error",
@@ -422,6 +410,7 @@ func TestGenerateApplyConfiguration(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.NotNil(t, result)
+			defs := defaultsFor(falco, tt.wantKind)
 
 			// Kind and identity.
 			assert.Equal(t, tt.wantKind, result.GetKind())
@@ -446,7 +435,8 @@ func TestGenerateApplyConfiguration(t *testing.T) {
 			assert.NotNil(t, mainContainer["readinessProbe"], "readinessProbe should survive merge")
 
 			// SecurityContext survives merge.
-			assert.NotNil(t, mainContainer["securityContext"], "securityContext should survive merge")
+			privileged, _, _ := unstructured.NestedBool(mainContainer, "securityContext", "privileged")
+			assert.Equal(t, tt.wantKind == resources.ResourceTypeDaemonSet, privileged)
 
 			// Ports survive merge.
 			ports, _, _ := unstructured.NestedSlice(mainContainer, "ports")
@@ -461,7 +451,7 @@ func TestGenerateApplyConfiguration(t *testing.T) {
 
 			// VolumeMounts survive merge.
 			volumeMounts, _, _ := unstructured.NestedSlice(mainContainer, "volumeMounts")
-			assert.GreaterOrEqual(t, len(volumeMounts), len(falcoDefs.VolumeMounts))
+			assert.GreaterOrEqual(t, len(volumeMounts), len(defs.VolumeMounts))
 
 			// ServiceAccount.
 			saName, _, _ := unstructured.NestedString(result.Object, "spec", "template", "spec", "serviceAccountName")
@@ -473,7 +463,7 @@ func TestGenerateApplyConfiguration(t *testing.T) {
 
 			// Volumes.
 			volumes, _, _ := unstructured.NestedSlice(result.Object, "spec", "template", "spec", "volumes")
-			assert.GreaterOrEqual(t, len(volumes), tt.wantVolumeMinCount)
+			assert.GreaterOrEqual(t, len(volumes), len(defs.Volumes))
 
 			// Replicas (Deployment only).
 			if tt.wantReplicas > 0 {
@@ -685,7 +675,7 @@ func TestGenerateApplyConfigurationSidecarProbes(t *testing.T) {
 
 // TestGenerateApplyConfigurationSidecarAppArmorProfile verifies that the sidecar sets no AppArmor profile
 // unless the flag enables it, that a user-supplied profile replaces the flag's, and that the rest of the
-// security context survives.
+// security context survives. The flag does not apply to a Deployment, whose Falco is unprivileged by default.
 func TestGenerateApplyConfigurationSidecarAppArmorProfile(t *testing.T) {
 	tests := []struct {
 		name          string
@@ -761,7 +751,11 @@ func TestGenerateApplyConfigurationSidecarAppArmorProfile(t *testing.T) {
 
 				sidecar := mustFindContainer(t, mustGetContainers(t, result), falcoDefs.SidecarContainerName)
 				gotType, _, _ := unstructured.NestedString(sidecar, "securityContext", "appArmorProfile", "type")
-				assert.Equal(t, tt.wantType, gotType)
+				wantType := tt.wantType
+				if resourceType == resources.ResourceTypeDeployment && tt.userProfile == nil {
+					wantType = ""
+				}
+				assert.Equal(t, wantType, gotType)
 				gotLocalhost, _, _ := unstructured.NestedString(sidecar, "securityContext", "appArmorProfile", "localhostProfile")
 				assert.Equal(t, tt.wantLocalhost, gotLocalhost)
 				_, hasRunAsUser, _ := unstructured.NestedFieldNoCopy(sidecar, "securityContext", "runAsUser")
@@ -1166,4 +1160,159 @@ func TestGenerateApplyConfigurationReloadControlUserOverrides(t *testing.T) {
 	initContainers, _, err = unstructured.NestedSlice(result.Object, "spec", "template", "spec", "initContainers")
 	require.NoError(t, err)
 	assert.Equal(t, "registry.example.com/init:custom", mustFindContainer(t, initContainers, reloadInitContainer)["image"])
+}
+
+func TestGenerateApplyConfigurationDriver(t *testing.T) {
+	modernEBPF := &instancev1alpha1.FalcoDriver{Kind: instancev1alpha1.DriverKindModernEBPF}
+	podSpec := func(t *testing.T, falco *instancev1alpha1.Falco) *corev1.PodSpec {
+		t.Helper()
+		result, err := generateApplyConfiguration(falco, resources.ResourceTypeDeployment, "", "")
+		require.NoError(t, err)
+		spec, err := podSpecOf(result)
+		require.NoError(t, err)
+		return spec
+	}
+	falcoContainer := func(t *testing.T, spec *corev1.PodSpec) *corev1.Container {
+		t.Helper()
+		for i := range spec.Containers {
+			if spec.Containers[i].Name == falcoDefs.ContainerName {
+				return &spec.Containers[i]
+			}
+		}
+		require.Fail(t, "no falco container")
+		return nil
+	}
+
+	t.Run("unset keeps the defaults of the version on a DaemonSet", func(t *testing.T) {
+		for _, version := range []string{falcoWithSocket, falcoWithoutSocket} {
+			falco := newTestFalcoName()
+			falco.Spec.Version = new(version)
+			assert.Equal(t, resources.FalcoDefaultsFor(version), defaultsFor(falco, resources.ResourceTypeDaemonSet))
+		}
+	})
+
+	t.Run("a Deployment has no host access with nodriver, set or not", func(t *testing.T) {
+		for _, driver := range []*instancev1alpha1.FalcoDriver{nil, {Kind: instancev1alpha1.DriverKindNoDriver}} {
+			falco := newTestFalcoName()
+			falco.Spec.Driver = driver
+			spec := podSpec(t, falco)
+			for i := range spec.Volumes {
+				assert.Nil(t, spec.Volumes[i].HostPath, spec.Volumes[i].Name)
+			}
+			assert.Nil(t, falcoContainer(t, spec).SecurityContext)
+		}
+	})
+
+	t.Run("a Deployment with a syscall driver keeps its host access", func(t *testing.T) {
+		falco := newTestFalcoName()
+		falco.Spec.Driver = modernEBPF
+		assert.Equal(t, new(true), falcoContainer(t, podSpec(t, falco)).SecurityContext.Privileged)
+	})
+
+	t.Run("podTemplateSpec is merged over the driver", func(t *testing.T) {
+		falco := newTestFalcoName()
+		falco.Spec.Driver = &instancev1alpha1.FalcoDriver{Kind: instancev1alpha1.DriverKindNoDriver}
+		falco.Spec.PodTemplateSpec = &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+			Volumes: []corev1.Volume{{Name: "audit", VolumeSource: corev1.VolumeSource{
+				HostPath: &corev1.HostPathVolumeSource{Path: "/var/log/audit"}}}},
+			Containers: []corev1.Container{{
+				Name:            falcoDefs.ContainerName,
+				SecurityContext: &corev1.SecurityContext{Privileged: new(true)},
+				VolumeMounts:    []corev1.VolumeMount{{Name: "audit", MountPath: "/audit"}},
+			}},
+		}}
+		spec := podSpec(t, falco)
+		container := falcoContainer(t, spec)
+		require.NotNil(t, container.SecurityContext)
+		assert.Equal(t, new(true), container.SecurityContext.Privileged)
+		assert.Contains(t, container.VolumeMounts, corev1.VolumeMount{Name: "audit", MountPath: "/audit"})
+	})
+
+	t.Run("mounting a default host volume by name needs a driver that has it", func(t *testing.T) {
+		etcVolume := corev1.Volume{Name: "etc-fs", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/etc"}}}
+		for _, tt := range []struct {
+			name         string
+			resourceType string
+			driver       *instancev1alpha1.FalcoDriver
+			volume       string
+			init         bool
+			volumes      []corev1.Volume
+			wantErr      bool
+		}{
+			{name: "Deployment without driver", resourceType: resources.ResourceTypeDeployment, volume: "etc-fs", wantErr: true},
+			{name: "init container", resourceType: resources.ResourceTypeDeployment, volume: "etc-fs", init: true, wantErr: true},
+			{name: "volume added by the user", resourceType: resources.ResourceTypeDeployment, volume: "etc-fs", volumes: []corev1.Volume{etcVolume}},
+			{name: "driver that has it", resourceType: resources.ResourceTypeDeployment, driver: modernEBPF, volume: "etc-fs"},
+			{name: "DaemonSet whose driver drops it", resourceType: resources.ResourceTypeDaemonSet, driver: modernEBPF, volume: "boot-fs", wantErr: true},
+			{name: "DaemonSet without driver", resourceType: resources.ResourceTypeDaemonSet, volume: "boot-fs"},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				falco := newTestFalcoName()
+				falco.Spec.Driver = tt.driver
+				container := corev1.Container{Name: falcoDefs.ContainerName, VolumeMounts: []corev1.VolumeMount{{Name: tt.volume, MountPath: "/mine"}}}
+				spec := corev1.PodSpec{Volumes: tt.volumes}
+				if tt.init {
+					container.Name = "setup"
+					spec.InitContainers = []corev1.Container{container}
+				} else {
+					spec.Containers = []corev1.Container{container}
+				}
+				falco.Spec.PodTemplateSpec = &corev1.PodTemplateSpec{Spec: spec}
+				_, err := generateApplyConfiguration(falco, tt.resourceType, "", "")
+				if !tt.wantErr {
+					require.NoError(t, err)
+					return
+				}
+				require.ErrorContains(t, err, "container "+container.Name)
+				require.ErrorContains(t, err, "volume "+tt.volume)
+			})
+		}
+	})
+
+	t.Run("changing the source of a default host volume needs a driver that mounts it", func(t *testing.T) {
+		hostPath := func(name string) corev1.Volume {
+			return corev1.Volume{Name: name, VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/custom"}}}
+		}
+		for _, tt := range []struct {
+			name         string
+			resourceType string
+			driver       *instancev1alpha1.FalcoDriver
+			volume       string
+			mounts       []corev1.VolumeMount
+			wantErr      bool
+		}{
+			{name: "Deployment without driver", resourceType: resources.ResourceTypeDeployment, volume: "containerd-socket", wantErr: true},
+			{name: "DaemonSet whose driver drops it", resourceType: resources.ResourceTypeDaemonSet, driver: modernEBPF, volume: "boot-fs", wantErr: true},
+			{name: "mounted by the user too", resourceType: resources.ResourceTypeDeployment, volume: "containerd-socket",
+				mounts: []corev1.VolumeMount{{Name: "containerd-socket", MountPath: "/host/run/containerd/"}}},
+			{name: "driver that mounts it", resourceType: resources.ResourceTypeDeployment, driver: modernEBPF, volume: "containerd-socket"},
+			{name: "DaemonSet without driver", resourceType: resources.ResourceTypeDaemonSet, volume: "containerd-socket"},
+			{name: "default mount replaced with another volume", resourceType: resources.ResourceTypeDaemonSet, driver: modernEBPF, volume: "mine",
+				mounts: []corev1.VolumeMount{{Name: "mine", MountPath: "/host/etc"}}},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				falco := newTestFalcoName()
+				falco.Spec.Driver = tt.driver
+				falco.Spec.PodTemplateSpec = &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+					Volumes:    []corev1.Volume{hostPath(tt.volume)},
+					Containers: []corev1.Container{{Name: falcoDefs.ContainerName, VolumeMounts: tt.mounts}},
+				}}
+				_, err := generateApplyConfiguration(falco, tt.resourceType, "", "")
+				if tt.wantErr {
+					require.ErrorContains(t, err, "sets the volume "+tt.volume)
+					return
+				}
+				require.NoError(t, err)
+			})
+		}
+	})
+
+	t.Run("HOST_ROOT can be set back with nodriver", func(t *testing.T) {
+		falco := newTestFalcoName()
+		hostRoot := corev1.EnvVar{Name: "HOST_ROOT", Value: "/host"}
+		falco.Spec.PodTemplateSpec = &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: falcoDefs.ContainerName, Env: []corev1.EnvVar{hostRoot}}},
+		}}
+		assert.Contains(t, falcoContainer(t, podSpec(t, falco)).Env, hostRoot)
+	})
 }

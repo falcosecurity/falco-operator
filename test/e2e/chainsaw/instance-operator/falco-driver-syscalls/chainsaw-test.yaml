@@ -1,0 +1,155 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: falco-driver-syscalls
+spec:
+  description: |
+    The spec.driver.kind values that collect syscalls limit the host mounts of a DaemonSet to what
+    the driver needs.
+    1. Create a DaemonSet with the modern_ebpf kind; assert its host mounts and that Falco becomes
+       ready with them.
+    2. Switch to kmod; assert the host mounts and engine.kind. The pods are not waited for: the
+       kernel module is not loaded on the nodes of the test cluster.
+    3. Remove spec.driver; assert that every default host mount and engine.kind are back.
+
+  bindings:
+    - name: falco_name
+      value: falco-driver-syscalls-test
+    - name: test_name
+      value: falco-driver-syscalls
+    - name: common_paths
+      value: ["/etc", "/proc", "/run/containerd", "/run/crio", "/run/host-containerd", "/run/k3s/containerd", "/var/run"]
+    - name: pod_template_spec
+      value:
+        spec:
+          containers:
+            - name: falco
+              image: (env('CHAINSAW_FALCO_IMAGE'))
+              tty: true
+            - name: artifact-operator
+              image: (env('CHAINSAW_ARTIFACT_OPERATOR_IMAGE'))
+              imagePullPolicy: Never
+
+  steps:
+    - name: Create-with-modern-ebpf
+      try:
+        - apply:
+            resource:
+              apiVersion: instance.falcosecurity.dev/v1alpha1
+              kind: Falco
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              spec:
+                type: DaemonSet
+                driver:
+                  kind: modern_ebpf
+                podTemplateSpec: ($pod_template_spec)
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: DaemonSet
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              spec:
+                template:
+                  spec:
+                    (sort(volumes[?hostPath != null].hostPath.path) == sort([$common_paths, `["/sys/kernel"]`][])): true
+                    (containers[?name == 'falco']):
+                      - securityContext:
+                          privileged: true
+        - assert:
+            resource:
+              apiVersion: v1
+              kind: ConfigMap
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              "(contains(data.\"falco.yaml\", 'kind: modern_ebpf'))": true
+
+    - name: Wait-for-falco-pods-ready
+      use:
+        template: ../../common/_step_templates/wait-falco-pod-ready.yaml
+
+    - name: Switch-to-kmod
+      try:
+        - patch:
+            resource:
+              apiVersion: instance.falcosecurity.dev/v1alpha1
+              kind: Falco
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              spec:
+                driver:
+                  kind: kmod
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: DaemonSet
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              spec:
+                template:
+                  spec:
+                    (sort(volumes[?hostPath != null].hostPath.path) == sort([$common_paths, `["/dev", "/sys/module"]`][])): true
+                    (containers[?name == 'falco']):
+                      - securityContext:
+                          privileged: true
+        - assert:
+            resource:
+              apiVersion: v1
+              kind: ConfigMap
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              "(contains(data.\"falco.yaml\", 'kind: kmod'))": true
+
+    - name: Remove-driver
+      try:
+        - patch:
+            resource:
+              apiVersion: instance.falcosecurity.dev/v1alpha1
+              kind: Falco
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              spec:
+                driver: null
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: DaemonSet
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              spec:
+                template:
+                  spec:
+                    (sort(volumes[?hostPath != null].hostPath.path) == sort([$common_paths, `["/boot", "/dev", "/lib/modules", "/sys/kernel", "/sys/module", "/usr"]`][])): true
+                    (containers[?name == 'falco']):
+                      - securityContext:
+                          privileged: true
+        - assert:
+            resource:
+              apiVersion: v1
+              kind: ConfigMap
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              "(contains(data.\"falco.yaml\", 'kind: modern_ebpf'))": true
+
+  catch:
+    - description: Capture debug snapshot on failure
+      script:
+        env:
+          - name: TEST_NAME
+            value: ($test_name)
+          - name: NAMESPACE
+            value: ($namespace)
+          - name: OPERATOR_NAMESPACE
+            value: falco-operator
+        content: |
+          bash ../../common/scripts/debug_snapshot.sh
