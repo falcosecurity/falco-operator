@@ -17,6 +17,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -24,11 +25,10 @@ import (
 	"io/fs"
 	"reflect"
 	"slices"
+	"strconv"
 
 	"gopkg.in/yaml.v3"
-	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	artifactv1alpha1 "github.com/falcosecurity/falco-operator/api/artifact/v1alpha1"
@@ -283,40 +283,35 @@ func (n *Node) restorePluginsConfig(ctx context.Context, plugins []*artifactv1al
 	return err
 }
 
-// errInitConfigSourcesExclusive is returned for a Plugin that sets both sources of its init config. The CRD cannot
-// reject it: initConfig is schemaless, so a CEL rule of the CRD cannot see it.
-var errInitConfigSourcesExclusive = errors.New("spec.config.initConfig and spec.config.configMapRef are mutually exclusive")
-
 // withConfigMapInitConfig returns plugin with the init config its spec.config.configMapRef names read into
 // spec.config.initConfig, or plugin itself when it references no ConfigMap. The ConfigMap holds the init config as
-// YAML under commonv1alpha1.ConfigMapPluginInitConfigKey; a key holding no value leaves the plugin without one.
-// A plugin that also sets spec.config.initConfig gets errInitConfigSourcesExclusive.
+// YAML; a key holding no value leaves the plugin without one.
 func (n *Node) withConfigMapInitConfig(ctx context.Context, plugin *artifactv1alpha1.Plugin) (*artifactv1alpha1.Plugin, error) {
-	if plugin.Spec.Config == nil || plugin.Spec.Config.ConfigMapRef == nil {
+	ref := initConfigMapRef(plugin)
+	if ref == nil {
 		return plugin, nil
 	}
-	if plugin.Spec.Config.InitConfig != nil && len(plugin.Spec.Config.InitConfig.Raw) > 0 {
-		return nil, errInitConfigSourcesExclusive
-	}
-	name := plugin.Spec.Config.ConfigMapRef.Name
-	configMap := &corev1.ConfigMap{}
-	if err := n.cl.Get(ctx, client.ObjectKey{Namespace: plugin.Namespace, Name: name}, configMap); err != nil {
+	fetched, err := n.fetcher.FetchConfigMap(ctx, plugin.Namespace, ref, artifact.KindPlugin)
+	if err != nil {
 		return nil, err
 	}
-	data, ok := configMap.Data[commonv1alpha1.ConfigMapPluginInitConfigKey]
-	if !ok {
-		return nil, fmt.Errorf("ConfigMap %s/%s missing expected key %q",
-			plugin.Namespace, name, commonv1alpha1.ConfigMapPluginInitConfigKey)
-	}
-	initConfig, err := common.YAMLToJSONRaw([]byte(data))
+	initConfig, err := common.YAMLToJSONRaw(fetched.Content)
 	if err != nil {
 		return nil, fmt.Errorf("parse key %q of ConfigMap %s/%s: %w",
-			commonv1alpha1.ConfigMapPluginInitConfigKey, plugin.Namespace, name, err)
+			commonv1alpha1.ConfigMapPluginInitConfigKey, plugin.Namespace, ref.Name, err)
 	}
 	resolved := plugin.DeepCopy()
 	resolved.Spec.Config.InitConfig = initConfig
-	resolved.Spec.Config.ConfigMapRef = nil
 	return resolved, nil
+}
+
+// initConfigMapRef returns the reference to the ConfigMap holding the plugin's init config. It is nil when there is
+// none, and when the plugin has no OCI artifact: nothing is configured then, so the ConfigMap is not needed.
+func initConfigMapRef(plugin *artifactv1alpha1.Plugin) *commonv1alpha1.ConfigMapRef {
+	if plugin.Spec.OCIArtifact == nil || plugin.Spec.Config == nil {
+		return nil
+	}
+	return plugin.Spec.Config.ConfigMapRef
 }
 
 // UnmarshalYAML reads an installed init_config using the same JSON model as the CR.
@@ -338,11 +333,43 @@ func (c *initConfig) MarshalYAML() (any, error) {
 	if c == nil || c.JSON == nil || len(c.Raw) == 0 {
 		return nil, nil
 	}
+	// Decoding numbers as float64 would lose digits of large integers.
+	decoder := json.NewDecoder(bytes.NewReader(c.Raw))
+	decoder.UseNumber()
 	var data any
-	if err := json.Unmarshal(c.Raw, &data); err != nil {
+	if err := decoder.Decode(&data); err != nil {
 		return nil, err
 	}
-	return data, nil
+	return resolveNumbers(data)
+}
+
+// resolveNumbers replaces every json.Number in value, which YAML would write as a string, with the integer or float
+// it holds.
+func resolveNumbers(value any) (any, error) {
+	var err error
+	switch v := value.(type) {
+	case map[string]any:
+		for key := range v {
+			if v[key], err = resolveNumbers(v[key]); err != nil {
+				return nil, err
+			}
+		}
+	case []any:
+		for i := range v {
+			if v[i], err = resolveNumbers(v[i]); err != nil {
+				return nil, err
+			}
+		}
+	case json.Number:
+		if i, err := v.Int64(); err == nil {
+			return i, nil
+		}
+		if u, err := strconv.ParseUint(v.String(), 10, 64); err == nil {
+			return u, nil
+		}
+		return v.Float64()
+	}
+	return value, nil
 }
 
 func (p *pluginConfig) isSame(other *pluginConfig) bool {

@@ -22,11 +22,18 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
+
+	"github.com/falcosecurity/falco-operator/internal/pkg/common"
 )
 
-// RecordWarning records a Warning event on obj with the given reason and formatted message.
+// maxEventNoteLength is the longest note, in bytes, the API server accepts in an Event.
+const maxEventNoteLength = 1024
+
+// RecordWarning records a Warning event on obj with the given reason and formatted message, truncated to what an Event
+// can hold.
 func RecordWarning(r events.EventRecorder, obj runtime.Object, reason, messageFmt string, args ...any) {
-	r.Eventf(obj, nil, corev1.EventTypeWarning, reason, reason, messageFmt, args...)
+	r.Eventf(obj, nil, corev1.EventTypeWarning, reason, reason, "%s",
+		common.Truncate(fmt.Sprintf(messageFmt, args...), maxEventNoteLength))
 }
 
 // RecordNormal records a Normal event on obj with the given reason and message.

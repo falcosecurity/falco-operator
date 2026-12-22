@@ -67,10 +67,18 @@ func (n *Node) applyPlugin(ctx context.Context, plugin *artifactv1alpha1.Plugin,
 		return nil
 	}
 
+	// The init config is read before anything is written, so that a ConfigMap that cannot be used does not leave a
+	// new binary with the configuration of the old one.
+	resolved, err := n.withConfigMapInitConfig(ctx, plugin)
+	if err != nil {
+		log.FromContext(ctx).Error(err, "unable to read plugin init config from ConfigMap")
+		n.reportPluginConfigFailed(plugin, status, err)
+		return err
+	}
 	if err := n.ensurePluginBinary(ctx, plugin, status); err != nil {
 		return err
 	}
-	return n.ensurePluginConfig(ctx, plugin, status)
+	return n.ensurePluginConfig(ctx, resolved, status)
 }
 
 // pluginStoreFailures is what a Plugin calls a failed store of its one source. Everything else
@@ -253,41 +261,41 @@ func (n *Node) ensurePluginConfig(
 	logger := log.FromContext(ctx)
 	logger.V(1).Info("Ensuring plugin configuration")
 
-	resolved, err := n.withConfigMapInitConfig(ctx, plugin)
-	if err != nil {
-		logger.Error(err, "unable to resolve plugin init config from ConfigMap", "configMap", plugin.Spec.Config.ConfigMapRef.Name)
-		artifact.RecordWarning(n.recorder, plugin,
-			artifact.ReasonConfigMapPluginConfigStoreFailed, artifact.MessageFormatConfigMapPluginConfigStoreFailed, err.Error())
-		apimeta.SetStatusCondition(&status.Conditions, common.NewConfigProgrammedCondition(
-			metav1.ConditionFalse, artifact.ReasonConfigProgramFailed,
-			fmt.Sprintf(artifact.MessageFormatConfigMapPluginConfigStoreFailed, err.Error()), gen,
-		))
-		return err
-	}
-
-	configAction, _, err := n.AddPluginConfig(ctx, resolved)
+	configAction, _, err := n.AddPluginConfig(ctx, plugin)
 	if err != nil {
 		if blocked, ok := errors.AsType[*BlockedError](err); ok {
 			n.reportRenameBlocked(ctx, plugin, status, blocked)
 			return err
 		}
 		logger.Error(err, "unable to store plugin config")
-		artifact.RecordWarning(n.recorder, plugin,
-			artifact.ReasonInlinePluginConfigStoreFailed, artifact.MessageFormatInlinePluginConfigStoreFailed, err.Error())
-		apimeta.SetStatusCondition(&status.Conditions, common.NewConfigProgrammedCondition(
-			metav1.ConditionFalse, artifact.ReasonConfigProgramFailed,
-			fmt.Sprintf(artifact.MessageFormatInlinePluginConfigStoreFailed, err.Error()), gen,
-		))
+		n.reportPluginConfigFailed(plugin, status, err)
 		return err
 	}
 
-	artifact.RecordStoreEvent(n.recorder, plugin, configAction, artifact.MediumInline)
+	medium := artifact.MediumInline
+	if initConfigMapRef(plugin) != nil {
+		medium = artifact.MediumConfigMap
+	}
+	artifact.RecordStoreEvent(n.recorder, plugin, configAction, medium)
 	// The condition is set whatever configAction was: an entry the node already holds unchanged is programmed
 	// too, and an earlier reconcile's status may never have landed.
 	apimeta.SetStatusCondition(&status.Conditions, common.NewConfigProgrammedCondition(
 		metav1.ConditionTrue, artifact.ReasonConfigProgrammed, artifact.MessageConfigProgrammed, gen,
 	))
 	return nil
+}
+
+// reportPluginConfigFailed says, in the Plugin's conditions and events, that its configuration could not be read or
+// written, naming where its init config comes from.
+func (n *Node) reportPluginConfigFailed(plugin *artifactv1alpha1.Plugin, status *artifactv1alpha1.NodeArtifactStatus, err error) {
+	reason, format := artifact.ReasonInlinePluginConfigStoreFailed, artifact.MessageFormatInlinePluginConfigStoreFailed
+	if initConfigMapRef(plugin) != nil {
+		reason, format = artifact.ReasonConfigMapPluginConfigStoreFailed, artifact.MessageFormatConfigMapPluginConfigStoreFailed
+	}
+	artifact.RecordWarning(n.recorder, plugin, reason, format, err.Error())
+	apimeta.SetStatusCondition(&status.Conditions, common.NewConfigProgrammedCondition(
+		metav1.ConditionFalse, artifact.ReasonConfigProgramFailed, fmt.Sprintf(format, err.Error()), plugin.GetGeneration(),
+	))
 }
 
 // reportRenameBlocked says, in the Plugin's conditions and events, that its entry in the shared plugin configuration
@@ -310,9 +318,5 @@ func (n *Node) resolvePluginReferences(
 	// A Plugin's registry auth Secret is the instance operator's: it pulls from the registry and reports a missing
 	// Secret on the Plugin. The node gets the binary from the artifact server, so the one reference it resolves is
 	// the ConfigMap holding the plugin's init config, when there is one.
-	var configMapRef *commonv1alpha1.ConfigMapRef
-	if plugin.Spec.Config != nil {
-		configMapRef = plugin.Spec.Config.ConfigMapRef
-	}
-	return resolveReferences(ctx, n.cl, n.recorder, plugin, &status.Conditions, configMapRef)
+	return resolveReferences(ctx, n.cl, n.recorder, plugin, &status.Conditions, initConfigMapRef(plugin))
 }

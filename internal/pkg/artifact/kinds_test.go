@@ -64,7 +64,7 @@ func TestKinds_Registrations(t *testing.T) {
 		KindPlugin: {
 			dir: "/plugins", sources: []Medium{MediumOCI},
 			perm: 0o755, glob: "*.so",
-			ociType: puller.Plugin, perPlatform: true,
+			configMapKey: commonv1alpha1.ConfigMapPluginInitConfigKey, ociType: puller.Plugin, perPlatform: true,
 			sampleName: "my-plugin", sampleMedium: MediumOCI, samplePrio: priority.DefaultPriority,
 			sampleFile: "my-plugin.so",
 		},
@@ -87,8 +87,9 @@ func TestKinds_Registrations(t *testing.T) {
 		assert.Equal(t, expected.configMapKey, info.ConfigMapKey)
 		assert.Equal(t, expected.ociType, info.OCIArtifactType)
 		assert.Equal(t, expected.perPlatform, info.PlatformSpecific)
-		assert.Equal(t, expected.configMapKey != "", info.Accepts(MediumConfigMap),
-			"a ConfigMap data key exactly when the kind has a ConfigMap source")
+		if info.Accepts(MediumConfigMap) {
+			assert.NotEmpty(t, info.ConfigMapKey, "a kind with a ConfigMap source has a data key to read it from")
+		}
 		assert.Equal(t, expected.ociType != "", info.Accepts(MediumOCI),
 			"an OCI artifact type exactly when the kind has an OCI source")
 

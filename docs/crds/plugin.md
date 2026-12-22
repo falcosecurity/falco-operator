@@ -134,7 +134,8 @@ spec:
 
 - The `initConfig` field accepts arbitrary nested JSON/YAML objects (since v0.2.0). In v0.1.x, it was limited to flat `map[string]string`.
 - The initialization config can instead be read from a ConfigMap with `config.configMapRef`. The ConfigMap must contain a key named `initConfig.yaml` holding the config as YAML; an empty value sets no initialization config. A change of the ConfigMap rewrites the plugin configuration on the nodes the Plugin is assigned to; see [artifact reloads](../configuration.md#artifact-reloads).
-- `config.initConfig` and `config.configMapRef` are mutually exclusive. A Plugin that sets both is not programmed: `ConfigProgrammed` is `False` and says why. The same happens when the ConfigMap lacks the `initConfig.yaml` key or holds invalid YAML; a missing ConfigMap sets `ResolvedRefs` to `False`.
+- `config.initConfig` and `config.configMapRef` are mutually exclusive: the API server rejects a Plugin that sets both.
+- When the ConfigMap lacks the `initConfig.yaml` key, or the key does not hold exactly one valid YAML document without duplicate keys, `ConfigProgrammed` is `False` and says why. A missing ConfigMap sets `ResolvedRefs` to `False`. In both cases neither the plugin binary nor its configuration is changed on the node.
 - When `config.name` is not specified, the operator derives it from the OCI artifact metadata.
 - The operator manages plugin configuration entries in the shared Falco config automatically.
 - The operator adds a finalizer to referenced Secrets and ConfigMaps to prevent accidental deletion.

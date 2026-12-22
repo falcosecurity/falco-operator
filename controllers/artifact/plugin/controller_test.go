@@ -892,7 +892,6 @@ func TestEnsurePluginConfig(t *testing.T) {
 			},
 			wantEvents: []string{
 				"Normal ReferenceResolved All references were resolved successfully",
-				"Normal ArtifactStored oci artifact stored successfully",
 				"Warning ConfigMapPluginConfigStoreFailed Failed to store ConfigMap plugin config: " +
 					`ConfigMap default/init-cm missing expected key "initConfig.yaml"`,
 			},
@@ -919,7 +918,34 @@ func TestEnsurePluginConfig(t *testing.T) {
 			wantEvents: []string{
 				"Normal ReferenceResolved All references were resolved successfully",
 				"Normal ArtifactStored oci artifact stored successfully",
-				"Normal ArtifactStored inline artifact stored successfully",
+				"Normal ArtifactStored configmap artifact stored successfully",
+			},
+		},
+		{
+			name: "failure to store config with init config from a ConfigMap names the ConfigMap",
+			objects: []client.Object{&corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: "init-cm", Namespace: testutil.TestNamespace},
+				Data:       map[string]string{commonv1alpha1.ConfigMapPluginInitConfigKey: "label_max_len: 100\n"},
+			}},
+			plugin: &artifactv1alpha1.Plugin{
+				ObjectMeta: metav1.ObjectMeta{Name: testPluginName, Namespace: testutil.TestNamespace},
+				Spec: artifactv1alpha1.PluginSpec{
+					OCIArtifact: &commonv1alpha1.OCIArtifact{
+						Image: commonv1alpha1.ImageSpec{Repository: "falcosecurity/plugins/test-plugin", Tag: "latest"},
+					},
+					Config: &artifactv1alpha1.PluginConfig{ConfigMapRef: &commonv1alpha1.ConfigMapRef{Name: "init-cm"}},
+				},
+			},
+			writeErr: errors.New("disk full"),
+			wantErr:  true,
+			wantConditions: []testutil.ConditionExpect{
+				{Type: commonv1alpha1.ConditionResolvedRefs.String(), Status: metav1.ConditionTrue, Reason: artifact.ReasonReferenceResolved},
+				{Type: commonv1alpha1.ConditionConfigProgrammed.String(), Status: metav1.ConditionFalse, Reason: artifact.ReasonConfigProgramFailed},
+			},
+			wantEvents: []string{
+				"Normal ReferenceResolved All references were resolved successfully",
+				"Normal ArtifactStored oci artifact stored successfully",
+				"Warning ConfigMapPluginConfigStoreFailed Failed to store ConfigMap plugin config: disk full",
 			},
 		},
 	}
@@ -1031,6 +1057,9 @@ func TestEnforceReferenceResolution(t *testing.T) {
 			plugin: &artifactv1alpha1.Plugin{
 				ObjectMeta: metav1.ObjectMeta{Name: testPluginName, Namespace: testutil.TestNamespace},
 				Spec: artifactv1alpha1.PluginSpec{
+					OCIArtifact: &commonv1alpha1.OCIArtifact{
+						Image: commonv1alpha1.ImageSpec{Repository: "falcosecurity/plugins/test", Tag: "latest"},
+					},
 					Config: &artifactv1alpha1.PluginConfig{ConfigMapRef: &commonv1alpha1.ConfigMapRef{Name: "init-cm"}},
 				},
 			},
@@ -1039,10 +1068,26 @@ func TestEnforceReferenceResolution(t *testing.T) {
 			},
 		},
 		{
+			name: "without an OCI artifact the init config ConfigMap is not needed and stale ResolvedRefs is removed",
+			plugin: &artifactv1alpha1.Plugin{
+				ObjectMeta: metav1.ObjectMeta{Name: testPluginName, Namespace: testutil.TestNamespace},
+				Spec: artifactv1alpha1.PluginSpec{
+					Config: &artifactv1alpha1.PluginConfig{ConfigMapRef: &commonv1alpha1.ConfigMapRef{Name: "not-needed"}},
+				},
+			},
+			presetConditions: []metav1.Condition{
+				common.NewResolvedRefsCondition(metav1.ConditionTrue, artifact.ReasonReferenceResolved, artifact.MessageReferencesResolved, 0),
+			},
+			wantNoConditions: true,
+		},
+		{
 			name: "missing init config ConfigMap fails the resolution",
 			plugin: &artifactv1alpha1.Plugin{
 				ObjectMeta: metav1.ObjectMeta{Name: testPluginName, Namespace: testutil.TestNamespace},
 				Spec: artifactv1alpha1.PluginSpec{
+					OCIArtifact: &commonv1alpha1.OCIArtifact{
+						Image: commonv1alpha1.ImageSpec{Repository: "falcosecurity/plugins/test", Tag: "latest"},
+					},
 					Config: &artifactv1alpha1.PluginConfig{ConfigMapRef: &commonv1alpha1.ConfigMapRef{Name: "missing-cm"}},
 				},
 			},

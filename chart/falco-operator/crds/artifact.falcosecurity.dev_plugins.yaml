@@ -57,8 +57,7 @@ spec:
                   configMapRef:
                     description: |-
                       ConfigMapRef specifies a reference to a ConfigMap holding the initialization configuration for the
-                      plugin, as YAML under the key initConfig.yaml. Mutually exclusive with InitConfig: a plugin that sets
-                      both is not programmed.
+                      plugin, as YAML under the key initConfig.yaml. Mutually exclusive with InitConfig.
                     properties:
                       name:
                         description: Name is the name of the ConfigMap.
@@ -85,6 +84,9 @@ spec:
                     description: OpenParams is the open parameters for the plugin.
                     type: string
                 type: object
+                x-kubernetes-validations:
+                - message: initConfig and configMapRef are mutually exclusive
+                  rule: '!(has(self.configMapRef) && has(dyn(self).initConfig))'
               ociArtifact:
                 description: OCIArtifact specifies the reference to an OCI artifact.
                 properties:

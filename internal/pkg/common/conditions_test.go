@@ -17,8 +17,11 @@
 package common
 
 import (
+	"strings"
 	"testing"
+	"unicode/utf8"
 
+	"github.com/stretchr/testify/assert"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	commonv1alpha1 "github.com/falcosecurity/falco-operator/api/common/v1alpha1"
@@ -270,4 +273,16 @@ func TestComputeProgrammedCondition_WaitsForCurrentGeneration(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNewCondition_TruncatesALongMessage(t *testing.T) {
+	// The two-byte characters start at an odd offset, so that the cut falls inside one.
+	message := "x" + strings.Repeat("é", 40000)
+
+	got := NewCondition(commonv1alpha1.ConditionConfigProgrammed, metav1.ConditionFalse, "Reason", message, 1).Message
+
+	assert.LessOrEqual(t, len(got), maxConditionMessageLength)
+	assert.True(t, utf8.ValidString(got))
+	assert.True(t, strings.HasSuffix(got, "é... (truncated)"), "got a message ending in %q", got[len(got)-20:])
+	assert.Equal(t, "short", Truncate("short", len("short")))
 }
