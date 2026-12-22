@@ -578,8 +578,7 @@ func (r *Reconciler) ensureService(ctx context.Context, falco *instancev1alpha1.
 // ensureConfigMap ensures the ConfigMap is created or updated.
 func (r *Reconciler) ensureConfigMap(ctx context.Context, falco *instancev1alpha1.Falco) error {
 	resourceType := resolveResourceType(falco.Spec.Type)
-	defs := resources.FalcoDefaultsFor(instance.ResolveVersion(falco, resources.FalcoDefaults))
-	configMapResource, err := resources.GenerateConfigMap(falco, defs, resourceType)
+	configMapResource, err := resources.GenerateConfigMap(falco, defaultsFor(falco, resourceType), resourceType)
 	if err != nil {
 		return fmt.Errorf("unsupported falco type: %s", resourceType)
 	}
