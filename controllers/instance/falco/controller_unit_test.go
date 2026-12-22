@@ -57,8 +57,16 @@ func newTestFalco() *instancev1alpha1.Falco {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      defaultName,
 			Namespace: testutil.TestNamespace,
+			UID:       "test-falco",
 		},
 	}
+}
+
+// controlledBy sets falco as the controller of obj, as the reconciler does on the workloads it creates.
+func controlledBy[T client.Object](t *testing.T, falco *instancev1alpha1.Falco, obj T) T {
+	t.Helper()
+	require.NoError(t, ctrl.SetControllerReference(falco, obj, testutil.Scheme(t, instancev1alpha1.AddToScheme)))
+	return obj
 }
 
 // newTestFalcoType returns a Falco fixture with the given Spec.Type set.
@@ -372,7 +380,8 @@ func TestCleanupDualDeployments(t *testing.T) {
 		existingObjs []client.Object
 		getErr       error
 		deleteErr    error
-		wantDeleted  string // "Deployment" or "DaemonSet" that should be deleted
+		wantDeleted  string        // "Deployment" or "DaemonSet" that should be deleted
+		wantKept     client.Object // workload of the other type that should not be deleted
 		wantErr      string
 	}{
 		{
@@ -386,7 +395,7 @@ func TestCleanupDualDeployments(t *testing.T) {
 			name:  "deletes DaemonSet when type is Deployment",
 			falco: newTestFalcoType(resources.ResourceTypeDeployment),
 			existingObjs: []client.Object{
-				builders.NewDaemonSet().WithName("test").WithNamespace(testutil.TestNamespace).Build(),
+				controlledBy(t, newTestFalco(), builders.NewDaemonSet().WithName("test").WithNamespace(testutil.TestNamespace).Build()),
 			},
 			wantDeleted: resources.ResourceTypeDaemonSet,
 		},
@@ -394,9 +403,35 @@ func TestCleanupDualDeployments(t *testing.T) {
 			name:  "deletes Deployment when type is DaemonSet",
 			falco: newTestFalcoType(resources.ResourceTypeDaemonSet),
 			existingObjs: []client.Object{
-				builders.NewDeployment().WithName("test").WithNamespace(testutil.TestNamespace).Build(),
+				controlledBy(t, newTestFalco(), builders.NewDeployment().WithName("test").WithNamespace(testutil.TestNamespace).Build()),
 			},
 			wantDeleted: resources.ResourceTypeDeployment,
+		},
+		{
+			name:  "keeps a DaemonSet without a controller",
+			falco: newTestFalcoType(resources.ResourceTypeDeployment),
+			existingObjs: []client.Object{
+				builders.NewDaemonSet().WithName("test").WithNamespace(testutil.TestNamespace).Build(),
+			},
+			wantKept: &appsv1.DaemonSet{},
+		},
+		{
+			name:  "keeps a Deployment without a controller",
+			falco: newTestFalcoType(resources.ResourceTypeDaemonSet),
+			existingObjs: []client.Object{
+				builders.NewDeployment().WithName("test").WithNamespace(testutil.TestNamespace).Build(),
+			},
+			wantKept: &appsv1.Deployment{},
+		},
+		{
+			name:  "keeps a Deployment controlled by another object",
+			falco: newTestFalcoType(resources.ResourceTypeDaemonSet),
+			existingObjs: []client.Object{
+				controlledBy(t, &instancev1alpha1.Falco{ObjectMeta: metav1.ObjectMeta{
+					Name: "other", Namespace: testutil.TestNamespace, UID: "other-falco",
+				}}, builders.NewDeployment().WithName("test").WithNamespace(testutil.TestNamespace).Build()),
+			},
+			wantKept: &appsv1.Deployment{},
 		},
 		{
 			name:    "returns error when Get fails with non-NotFound",
@@ -408,10 +443,18 @@ func TestCleanupDualDeployments(t *testing.T) {
 			name:  "returns error when Delete fails",
 			falco: newTestFalcoType(resources.ResourceTypeDeployment),
 			existingObjs: []client.Object{
-				builders.NewDaemonSet().WithName("test").WithNamespace(testutil.TestNamespace).Build(),
+				controlledBy(t, newTestFalco(), builders.NewDaemonSet().WithName("test").WithNamespace(testutil.TestNamespace).Build()),
 			},
 			deleteErr: fmt.Errorf("injected delete error"),
 			wantErr:   "injected delete error",
+		},
+		{
+			name:  "ignores a workload deleted by someone else",
+			falco: newTestFalcoType(resources.ResourceTypeDeployment),
+			existingObjs: []client.Object{
+				controlledBy(t, newTestFalco(), builders.NewDaemonSet().WithName("test").WithNamespace(testutil.TestNamespace).Build()),
+			},
+			deleteErr: k8serrors.NewNotFound(appsv1.Resource("daemonsets"), "test"),
 		},
 	}
 
@@ -448,6 +491,14 @@ func TestCleanupDualDeployments(t *testing.T) {
 			}
 
 			require.NoError(t, err)
+
+			if tt.wantKept != nil {
+				require.NoError(t, cl.Get(context.Background(), client.ObjectKeyFromObject(tt.falco), tt.wantKept))
+				return
+			}
+			if tt.deleteErr != nil {
+				return
+			}
 
 			switch tt.wantDeleted {
 			case resources.ResourceTypeDaemonSet:
@@ -833,6 +884,7 @@ func TestReconcileWorkloadSwitchPreservesPreviousOnInvalidOverlay(t *testing.T) 
 				previous = builders.NewDeployment().WithName(falco.Name).WithNamespace(falco.Namespace).Build()
 			}
 			previous.SetUID("previous-workload")
+			controlledBy(t, falco, previous)
 			configMap := builders.NewConfigMap().WithName(falco.Name).WithNamespace(falco.Namespace).
 				WithData(resources.FalcoDefaults.ConfigMapData[previousKind]).Build()
 			previousConfigMap := configMap.DeepCopy()
@@ -875,7 +927,7 @@ func TestReconcileWorkloadSwitchPreservesPreviousOnInvalidOverlay(t *testing.T) 
 func TestEnsureDeploymentConfigMapError(t *testing.T) {
 	scheme := testutil.Scheme(t, instancev1alpha1.AddToScheme)
 	falco := newTestFalcoType(resources.ResourceTypeDeployment)
-	previous := builders.NewDaemonSet().WithName(falco.Name).WithNamespace(falco.Namespace).Build()
+	previous := controlledBy(t, falco, builders.NewDaemonSet().WithName(falco.Name).WithNamespace(falco.Namespace).Build())
 	configMapErr := fmt.Errorf("injected ConfigMap apply error")
 	failConfigMap := true
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(falco, previous).
@@ -908,7 +960,7 @@ func TestEnsureDeploymentConfigMapError(t *testing.T) {
 func TestEnsureDeploymentCleanupError(t *testing.T) {
 	scheme := testutil.Scheme(t, instancev1alpha1.AddToScheme)
 	falco := newTestFalcoType(resources.ResourceTypeDeployment)
-	previous := builders.NewDaemonSet().WithName(falco.Name).WithNamespace(falco.Namespace).Build()
+	previous := controlledBy(t, falco, builders.NewDaemonSet().WithName(falco.Name).WithNamespace(falco.Namespace).Build())
 	cleanupErr := fmt.Errorf("injected cleanup error")
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(falco, previous).
 		WithInterceptorFuncs(interceptor.Funcs{
