@@ -1,0 +1,179 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: falco-refused-update
+spec:
+  description: |
+    An update of a Falco that is refused is reported in the Reconciled condition and leaves the
+    running workload as it is, whatever refuses it. Every refused step makes the same checks.
+    1. Create a Deployment and wait until it is ready.
+    2. Updates the operator refuses: a podTemplateSpec that has only the mount, or only the volume, of
+       a default host volume the driver leaves out. This includes one that also changes the type,
+       which would otherwise replace the workload.
+    3. An update the API server refuses: a mount of a volume that nothing defines.
+    4. Correct the update; it must be applied to the same Deployment.
+
+  bindings:
+    - name: falco_name
+      value: falco-refused-update-test
+    - name: test_name
+      value: falco-refused-update
+
+  steps:
+    - name: Create-falco
+      try:
+        - apply:
+            resource:
+              apiVersion: instance.falcosecurity.dev/v1alpha1
+              kind: Falco
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              spec:
+                type: Deployment
+                podTemplateSpec:
+                  spec:
+                    containers:
+                      - name: falco
+                        image: (env('CHAINSAW_FALCO_IMAGE'))
+                      - name: artifact-operator
+                        image: (env('CHAINSAW_ARTIFACT_OPERATOR_IMAGE'))
+                        imagePullPolicy: Never
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: Deployment
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+                generation: 1
+              status:
+                readyReplicas: 1
+
+    - name: Operator-refuses-mount-without-volume
+      use:
+        template: ../../common/_step_templates/patch-assert-falco-refused.yaml
+        with:
+          bindings:
+            - name: volume_mounts
+              value:
+                - name: etc-fs
+                  mountPath: /custom
+            - name: reason
+              value: ApplyConfigurationError
+            - name: message
+              value: mounts the volume etc-fs
+
+    - name: Operator-refuses-volume-without-mount
+      use:
+        template: ../../common/_step_templates/patch-assert-falco-refused.yaml
+        with:
+          bindings:
+            - name: volumes
+              value:
+                - name: containerd-socket
+                  hostPath:
+                    path: /run/custom
+            - name: reason
+              value: ApplyConfigurationError
+            - name: message
+              value: sets the volume containerd-socket
+
+    - name: Operator-refuses-change-of-type
+      use:
+        template: ../../common/_step_templates/patch-assert-falco-refused.yaml
+        with:
+          bindings:
+            - name: falco_type
+              value: DaemonSet
+            - name: driver
+              value:
+                kind: modern_ebpf
+            - name: volume_mounts
+              value:
+                - name: boot-fs
+                  mountPath: /custom
+            - name: reason
+              value: ApplyConfigurationError
+            - name: message
+              value: mounts the volume boot-fs
+
+    - name: API-server-refuses-unknown-volume
+      use:
+        template: ../../common/_step_templates/patch-assert-falco-refused.yaml
+        with:
+          bindings:
+            - name: volume_mounts
+              value:
+                - name: undefined-volume
+                  mountPath: /custom
+            - name: reason
+              value: ApplyPatchErrorOnUpdate
+            - name: message
+              value: undefined-volume
+
+    - name: Corrected-update-is-applied
+      try:
+        - patch:
+            resource:
+              apiVersion: instance.falcosecurity.dev/v1alpha1
+              kind: Falco
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              spec:
+                podTemplateSpec:
+                  spec:
+                    volumes:
+                      - name: custom
+                        emptyDir: {}
+                    containers:
+                      - name: falco
+                        image: (env('CHAINSAW_FALCO_IMAGE'))
+                        volumeMounts:
+                          - name: custom
+                            mountPath: /custom
+                      - name: artifact-operator
+                        image: (env('CHAINSAW_ARTIFACT_OPERATOR_IMAGE'))
+                        imagePullPolicy: Never
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: Deployment
+              (status.observedGeneration == metadata.generation): true
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+                generation: 2
+              spec:
+                template:
+                  spec:
+                    (containers[?name == 'falco'].volumeMounts[] | [?mountPath == '/custom']):
+                      - name: custom
+              status:
+                updatedReplicas: 1
+                readyReplicas: 1
+        - assert:
+            resource:
+              apiVersion: instance.falcosecurity.dev/v1alpha1
+              kind: Falco
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              (status.conditions[?type == 'Reconciled'].observedGeneration == [metadata.generation]): true
+              status:
+                (conditions[?type == 'Reconciled']):
+                  - status: 'True'
+
+  catch:
+    - description: Capture debug snapshot on failure
+      script:
+        env:
+          - name: TEST_NAME
+            value: ($test_name)
+          - name: NAMESPACE
+            value: ($namespace)
+          - name: OPERATOR_NAMESPACE
+            value: falco-operator
+        content: |
+          bash ../../common/scripts/debug_snapshot.sh
