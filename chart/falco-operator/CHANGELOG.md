@@ -8,12 +8,14 @@ release numbering uses [semantic versioning](http://semver.org).
 ### Breaking changes
 
 * Refuse `hostPID: true` in a Falco `podTemplateSpec` for a Falco earlier than 0.45.0, or of undeclared version. Falco Operator 0.5.0 accepted it together with `shareProcessNamespace: false`, and the sidecar could then send SIGHUP to the Falco of another pod. Existing pods keep running until the instance is corrected; see [upgrading](../../docs/configuration.md#host-pid-namespace-and-bpf-iterators).
+* Run Falco Deployments unprivileged and without host mounts by default, as they use no driver. Falco Operator 0.5.0 made them privileged and mounted the same host paths as for a DaemonSet. A Deployment that relies on them, because a `Config` changes `engine.kind`, a plugin reads from the host or its `podTemplateSpec` refers to a default host volume by name, must set `spec.driver.kind` or add what it needs in `podTemplateSpec` when upgrading; see [driver kind](../../docs/configuration.md#driver-kind).
 
 ### Other changes
 
 * Add `spec.config.configMapRef` to the Plugin CRD to read a plugin's initialization config from the `initConfig.yaml` key of a ConfigMap, as an alternative to the inline `spec.config.initConfig`.
 * Support `hostPID: true` in a Falco `podTemplateSpec` with Falco 0.45.0 and later, which lets Falco use BPF iterators.
 * Update `status.version` of a Falco only once its workload is applied, so a refused change no longer shows a version that is not deployed.
+* Add `spec.driver.kind` to the Falco CRD (`modern_ebpf`, `kmod` or `nodriver`) to limit the host mounts and privileges of Falco to what its driver needs. A DaemonSet that does not set it is unchanged.
 
 ## v0.4.0
 

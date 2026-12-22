@@ -47,7 +47,42 @@ When a Falco CR uses `type: Deployment`, the operator applies these defaults:
 | **Engine** | `engine.kind` | `nodriver` |
 | **Designed for** | | Plugin-only workloads |
 
-All other settings (outputs, webserver, resources) follow the same defaults as DaemonSet mode.
+Falco runs unprivileged and without host mounts, as with [`spec.driver.kind: nodriver`](#driver-kind). All other settings (outputs, webserver, resources) follow the same defaults as DaemonSet mode.
+
+### Driver Kind
+
+`spec.driver.kind` sets `engine.kind` and limits the host access of the Falco container to what that driver needs:
+
+| | `modern_ebpf` | `kmod` | `nodriver` (default for a Deployment) | *(unset, DaemonSet)* |
+|---|---|---|---|---|
+| `engine.kind` | `modern_ebpf` | `kmod` | `nodriver` | `modern_ebpf` |
+| Privileged | yes | yes | no | yes |
+| `/proc`, `/etc`, container runtime sockets | yes | yes | no | yes |
+| `/sys/kernel` | yes | no | no | yes |
+| `/dev`, `/sys/module` | no | yes | no | yes |
+| `/boot`, `/lib/modules`, `/usr` | no | no | no | yes |
+
+For example, this plugin-only Falco can run in a namespace enforcing the [Baseline Pod Security Standard](https://kubernetes.io/docs/concepts/security/pod-security-standards/#baseline):
+
+```yaml
+apiVersion: instance.falcosecurity.dev/v1alpha1
+kind: Falco
+metadata:
+  name: falco-plugins
+spec:
+  type: Deployment
+```
+
+- `kmod` requires the Falco kernel module to be loaded on the nodes already: the operator does not build or load it.
+- `nodriver` also empties `HOST_ROOT`, which the Falco image sets to `/host`, and leaves the `artifact-operator` container on the runtime's default AppArmor profile even with `artifactOperatorAppArmorUnconfined: true`.
+- With `nodriver`, plugins that receive events over the network or from a cloud API need no host access. Add what others need through `spec.podTemplateSpec`, which is merged over these settings: for example the volume with the audit log for `k8saudit` with a `file://` source. The `krsi` plugin loads its own eBPF programs: use it with `modern_ebpf`.
+- Do not set a different `engine.kind` in a `Config`: it changes the engine but not the mounts and privileges. Change `spec.driver.kind` instead.
+
+**Upgrading from v0.5.0:** a Deployment was privileged and had every default host mount. If yours relies on them, because a `Config` changes `engine.kind` or a plugin reads from the host, set `spec.driver.kind` or add what it needs through `spec.podTemplateSpec` when upgrading. This includes a `podTemplateSpec` that mounts a default host volume by its name, such as `etc-fs`, or only changes its source: the operator refuses it, and keeps the existing pods running, until `podTemplateSpec` has both the volume and its mount or you set a driver that has them. The same applies to a DaemonSet once it sets `spec.driver`.
+
+If you mount host paths under `/host` through `podTemplateSpec`, also set `HOST_ROOT` to `/host` on the `falco` container. Otherwise Falco reads the `/proc` and `/etc` of its own container, and the process and user details of the host are missing or wrong without any error. `spec.driver.kind` does this for you.
+
+To make Falco privileged again, prefer `spec.driver.kind` over `privileged: true` in `podTemplateSpec`. With `artifactOperatorAppArmorUnconfined: true` and a Falco earlier than 0.45.0, the latter also needs `securityContext.appArmorProfile.type: Unconfined` on the `artifact-operator` container: without it, AppArmor denies the signal that reloads Falco.
 
 ## Overriding Configuration
 
@@ -405,6 +440,8 @@ To fix this for every Falco instance, set the Helm value
 `artifactOperatorAppArmorUnconfined: true`. For installations without Helm, use
 `--artifact-operator-apparmor-unconfined` on the instance operator. It is disabled by
 default and rolls the Falco pods when changed. Nodes without AppArmor ignore the setting.
+It does not apply to instances with the [`nodriver` driver](#driver-kind), including Deployments by
+default: their Falco is not privileged, so it runs under the same profile as the Artifact Operator.
 
 It requires Kubernetes 1.30 or later: on 1.29 the API server rejects the workload with
 `appArmorProfile: field not declared in schema`.
