@@ -445,7 +445,9 @@ func (r *Reconciler) ensureDeployment(ctx context.Context, falco *instancev1alph
 	return nil
 }
 
-// cleanupDualDeployments ensures there is no dual deployment for the given Falco instance.
+// cleanupDualDeployments deletes the workload a previous spec.type left behind for the given Falco
+// instance. Only a workload controlled by falco is deleted: one of the same name created by anyone
+// else, such as a user or a Component, is left untouched.
 func (r *Reconciler) cleanupDualDeployments(ctx context.Context, falco *instancev1alpha1.Falco) error {
 	logger := log.FromContext(ctx)
 
@@ -472,10 +474,15 @@ func (r *Reconciler) cleanupDualDeployments(ctx context.Context, falco *instance
 			return err
 		}
 
-		// If the resource exists, delete it.
-		if err == nil {
+		// If the resource exists and belongs to this instance, delete it.
+		if err == nil && metav1.IsControlledBy(existingResource, falco) {
 			logger.Info("Deleting dual deployment resource", "kind", t)
-			if err := r.Delete(ctx, existingResource); err != nil {
+			uid := existingResource.GetUID()
+			if err := r.Delete(ctx, existingResource, client.Preconditions{UID: &uid}); err != nil {
+				if k8serrors.IsNotFound(err) {
+					// Someone else deleted it first, so there is nothing left to clean up or report.
+					continue
+				}
 				logger.Error(err, "unable to delete dual deployment resource", "kind", t)
 				return err
 			}
