@@ -69,6 +69,27 @@ spec:
           spec:
             description: FalcoSpec defines the desired state of Falco.
             properties:
+              driver:
+                description: |-
+                  Driver selects the driver Falco uses, and with it the host access of the Falco container.
+                  If omitted, a Deployment uses "nodriver". A DaemonSet uses the modern eBPF probe, privileged and
+                  with every default host mount.
+                properties:
+                  kind:
+                    description: |-
+                      Kind is the driver Falco uses. It sets engine.kind in the Falco configuration and limits the
+                      host mounts and privileges of the Falco container to what that driver needs.
+                      - "modern_ebpf": the modern eBPF probe.
+                      - "kmod": the kernel module, which must already be loaded on the nodes.
+                      - "nodriver": no syscalls, for plugin-only instances. Falco runs unprivileged and without host mounts.
+                    enum:
+                    - modern_ebpf
+                    - kmod
+                    - nodriver
+                    type: string
+                required:
+                - kind
+                type: object
               podTemplateSpec:
                 description: |-
                   PodTemplateSpec contains the pod template specification for the Falco instance.

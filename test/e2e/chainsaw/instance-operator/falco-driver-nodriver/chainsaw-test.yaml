@@ -1,0 +1,179 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: falco-driver-nodriver
+spec:
+  description: |
+    A plugin-only Falco with spec.driver.kind nodriver runs in a namespace that enforces the
+    Baseline Pod Security Standard, which forbids privileged containers and hostPath volumes.
+    1. Reject a driver kind that does not exist.
+    2. Create a Deployment with the nodriver kind; its pod must be admitted and become ready before
+       any plugin is installed, so Falco starts without /host/proc and without an event source.
+    3. Install the real k8saudit plugin; Falco must reload and report it as loaded.
+    4. Assert that no container restarted.
+    5. Remove spec.driver; a Deployment uses nodriver by default, so its workload must not change.
+
+  # Replaces the template of .chainsaw.yaml, so the trust label is repeated.
+  namespaceTemplate:
+    metadata:
+      labels:
+        artifact.falcosecurity.dev/trust: "true"
+        pod-security.kubernetes.io/enforce: baseline
+
+  bindings:
+    - name: falco_name
+      value: falco-driver-nodriver-test
+    - name: test_name
+      value: falco-driver-nodriver
+    - name: plugin_name
+      value: k8saudit
+
+  steps:
+    - name: Reject-unknown-driver-kind
+      try:
+        - create:
+            resource:
+              apiVersion: instance.falcosecurity.dev/v1alpha1
+              kind: Falco
+              metadata:
+                name: invalid-driver
+                namespace: ($namespace)
+              spec:
+                driver:
+                  kind: ebpf
+            expect:
+              - check:
+                  ($error != null): true
+
+    - name: Create-falco
+      try:
+        - apply:
+            resource:
+              apiVersion: instance.falcosecurity.dev/v1alpha1
+              kind: Falco
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              spec:
+                type: Deployment
+                driver:
+                  kind: nodriver
+                podTemplateSpec:
+                  spec:
+                    containers:
+                      - name: falco
+                        image: (env('CHAINSAW_FALCO_IMAGE'))
+                        tty: true
+                      - name: artifact-operator
+                        image: (env('CHAINSAW_ARTIFACT_OPERATOR_IMAGE'))
+                        imagePullPolicy: Never
+                      - name: netshoot
+                        image: (env('CHAINSAW_NETSHOOT_IMAGE'))
+                        command: ["sleep", "infinity"]
+
+    - name: Assert-deployment-has-no-host-access
+      try:
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: Deployment
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              spec:
+                template:
+                  spec:
+                    (length(volumes[?hostPath != null])): 0
+                    (containers[?name == 'falco']):
+                      - (securityContext.privileged == null): true
+              status:
+                readyReplicas: 1
+
+    - name: Install-k8saudit-plugin
+      use:
+        template: ../../common/_step_templates/apply-assert-plugin.yaml
+        with:
+          bindings:
+            - name: plugin_oci_repo
+              value: falco-test/plugin-k8saudit
+            - name: plugin_oci_tag
+              value: latest
+            - name: plugin_oci_registry
+              value: registry.oci-registry.svc.cluster.local:5000
+            - name: plugin_plain_http
+              value: true
+            - name: plugin_config
+              value:
+                openParams: "http://:9765/k8s-audit"
+
+    - name: Assert-plugin-loaded-in-falco
+      try:
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: FALCO_NAME
+                value: ($falco_name)
+              - name: PLUGIN_NAME
+                value: ($plugin_name)
+            content: |
+              bash ../../common/scripts/check_falco_plugin_loaded.sh
+            check:
+              (to_string(json_parse($stdout).status) == 'success'): true
+
+    - name: Assert-no-restarts
+      try:
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: FALCO_NAME
+                value: ($falco_name)
+            content: |
+              bash ../../common/scripts/check_no_pod_restarts.sh
+            check:
+              (to_string(json_parse($stdout).status) == 'success'): true
+
+    - name: Remove-driver
+      try:
+        - patch:
+            resource:
+              apiVersion: instance.falcosecurity.dev/v1alpha1
+              kind: Falco
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              spec:
+                driver: null
+        - assert:
+            resource:
+              apiVersion: instance.falcosecurity.dev/v1alpha1
+              kind: Falco
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+              status:
+                (conditions[?type == 'Reconciled']):
+                  - status: 'True'
+                    observedGeneration: 2
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: Deployment
+              metadata:
+                name: ($falco_name)
+                namespace: ($namespace)
+                generation: 1
+
+  catch:
+    - description: Capture debug snapshot on failure
+      script:
+        env:
+          - name: TEST_NAME
+            value: ($test_name)
+          - name: NAMESPACE
+            value: ($namespace)
+          - name: OPERATOR_NAMESPACE
+            value: falco-operator
+        content: |
+          bash ../../common/scripts/debug_snapshot.sh

@@ -16,6 +16,7 @@ The `Falco` Custom Resource defines a Falco instance in the cluster. The operato
 | `type` | `*string` | `DaemonSet` | Deployment mode: `DaemonSet` or `Deployment` |
 | `replicas` | `*int32` | `1` | Number of replicas (Deployment mode only) |
 | `version` | `*string` | *(built-in default)* | Falco version to deploy. A version-number or `latest` tag on the Falco container image in `podTemplateSpec` takes precedence. If that image has another kind of tag or is pinned by digest, this field declares the Falco version it holds. If omitted, the operator uses the built-in default pinned in this operator release. |
+| `driver.kind` | `string` | *(unset)* | Driver Falco uses: `modern_ebpf`, `kmod` or `nodriver`. Sets `engine.kind` and limits host mounts and privileges to what the driver needs. When unset, a Deployment uses `nodriver`, and a DaemonSet uses `modern_ebpf` with every default host mount. See [Driver Kind](../configuration.md#driver-kind). |
 | `podTemplateSpec` | `*corev1.PodTemplateSpec` | *(operator defaults)* | Custom pod template to override defaults |
 | `updateStrategy` | `*appsv1.DaemonSetUpdateStrategy` | — | Update strategy for DaemonSet mode |
 | `strategy` | `*appsv1.DeploymentStrategy` | — | Update strategy for Deployment mode |
@@ -85,6 +86,18 @@ spec:
     rollingUpdate:
       maxUnavailable: 1
       maxSurge: 1
+```
+
+### DaemonSet with only the host mounts of its driver
+
+```yaml
+apiVersion: instance.falcosecurity.dev/v1alpha1
+kind: Falco
+metadata:
+  name: falco
+spec:
+  driver:
+    kind: modern_ebpf
 ```
 
 ### Custom pod template

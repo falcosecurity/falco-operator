@@ -24,6 +24,26 @@ import (
 
 // NOTE: json tags are required.  Any new fields you add must have json tags for the fields to be serialized.
 
+const (
+	// DriverKindModernEBPF collects syscalls with the modern eBPF probe.
+	DriverKindModernEBPF = "modern_ebpf"
+	// DriverKindKmod collects syscalls with the Falco kernel module.
+	DriverKindKmod = "kmod"
+	// DriverKindNoDriver collects no syscalls, for plugin-only instances.
+	DriverKindNoDriver = "nodriver"
+)
+
+// FalcoDriver selects how Falco collects syscalls.
+type FalcoDriver struct {
+	// Kind is the driver Falco uses. It sets engine.kind in the Falco configuration and limits the
+	// host mounts and privileges of the Falco container to what that driver needs.
+	// - "modern_ebpf": the modern eBPF probe.
+	// - "kmod": the kernel module, which must already be loaded on the nodes.
+	// - "nodriver": no syscalls, for plugin-only instances. Falco runs unprivileged and without host mounts.
+	// +kubebuilder:validation:Enum=modern_ebpf;kmod;nodriver
+	Kind string `json:"kind"`
+}
+
 // FalcoSpec defines the desired state of Falco.
 type FalcoSpec struct {
 	// Type specifies the type of Kubernetes resource to deploy Falco.
@@ -51,6 +71,12 @@ type FalcoSpec struct {
 	//   pinned by digest, the image is kept and this field declares the version of Falco it holds.
 	// +optional
 	Version *string `json:"version,omitempty"`
+
+	// Driver selects the driver Falco uses, and with it the host access of the Falco container.
+	// If omitted, a Deployment uses "nodriver". A DaemonSet uses the modern eBPF probe, privileged and
+	// with every default host mount.
+	// +optional
+	Driver *FalcoDriver `json:"driver,omitempty"`
 
 	// PodTemplateSpec contains the pod template specification for the Falco instance.
 	// Users can customize metadata, initContainers, containers, volumes, tolerations, etc.

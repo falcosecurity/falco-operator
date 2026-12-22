@@ -1,0 +1,72 @@
+# Patch a Falco with a spec that must be refused, and check that the refusal is reported and that the
+# running Deployment is left as it is: same generation, still ready, and no DaemonSet next to it.
+# Required bindings: falco_name, namespace, reason and message (reason of the Reconciled condition
+# and a part of its message).
+# Optional bindings: falco_type (default Deployment), driver (default null), volumes and
+# volume_mounts of the falco container (default none).
+# The Deployment must be ready and never updated (generation 1).
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: StepTemplate
+metadata:
+  name: patch-assert-falco-refused
+spec:
+  bindings:
+    - name: falco_type
+      value: Deployment
+    - name: driver
+      value: (`null`)
+    - name: volumes
+      value: []
+    - name: volume_mounts
+      value: []
+  try:
+    - patch:
+        resource:
+          apiVersion: instance.falcosecurity.dev/v1alpha1
+          kind: Falco
+          metadata:
+            name: ($falco_name)
+            namespace: ($namespace)
+          spec:
+            type: ($falco_type)
+            driver: ($driver)
+            podTemplateSpec:
+              spec:
+                volumes: ($volumes)
+                containers:
+                  - name: falco
+                    image: (env('CHAINSAW_FALCO_IMAGE'))
+                    volumeMounts: ($volume_mounts)
+                  - name: artifact-operator
+                    image: (env('CHAINSAW_ARTIFACT_OPERATOR_IMAGE'))
+                    imagePullPolicy: Never
+    - assert:
+        resource:
+          apiVersion: instance.falcosecurity.dev/v1alpha1
+          kind: Falco
+          metadata:
+            name: ($falco_name)
+            namespace: ($namespace)
+          (status.conditions[?type == 'Reconciled'].observedGeneration == [metadata.generation]): true
+          status:
+            (conditions[?type == 'Reconciled']):
+              - status: 'False'
+                reason: ($reason)
+                (contains(message, $message)): true
+    - assert:
+        resource:
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: ($falco_name)
+            namespace: ($namespace)
+            generation: 1
+          status:
+            readyReplicas: 1
+    - error:
+        resource:
+          apiVersion: apps/v1
+          kind: DaemonSet
+          metadata:
+            name: ($falco_name)
+            namespace: ($namespace)

@@ -144,6 +144,8 @@ treating a successful API write as proof of installed files or loaded Falco stat
 |---------|-------|
 | Engine | `nodriver` (plugin-only) |
 | Designed for | Plugin-based event sources |
+| Security context | Unprivileged |
+| Host mounts | None |
 
 ### Artifact Operator Sidecar
 
