@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -446,8 +447,8 @@ func (r *Reconciler) ensureDeployment(ctx context.Context, falco *instancev1alph
 }
 
 // cleanupDualDeployments deletes the workload a previous spec.type left behind for the given Falco
-// instance. Only a workload controlled by falco is deleted: one of the same name created by anyone
-// else, such as a user or a Component, is left untouched.
+// instance. A workload of the same name created by anyone else, such as a user or a Component, is left
+// untouched (see generatedFor).
 func (r *Reconciler) cleanupDualDeployments(ctx context.Context, falco *instancev1alpha1.Falco) error {
 	logger := log.FromContext(ctx)
 
@@ -474,8 +475,8 @@ func (r *Reconciler) cleanupDualDeployments(ctx context.Context, falco *instance
 			return err
 		}
 
-		// If the resource exists and belongs to this instance, delete it.
-		if err == nil && metav1.IsControlledBy(existingResource, falco) {
+		// If the resource exists and was generated for this instance, delete it.
+		if err == nil && generatedFor(existingResource, falco) {
 			logger.Info("Deleting dual deployment resource", "kind", t)
 			uid := existingResource.GetUID()
 			if err := r.Delete(ctx, existingResource, client.Preconditions{UID: &uid}); err != nil {
@@ -492,6 +493,21 @@ func (r *Reconciler) cleanupDualDeployments(ctx context.Context, falco *instance
 	}
 
 	return nil
+}
+
+// generatedFor reports whether workload, which has the name and namespace of falco, was generated for it.
+// It is when falco controls it. It also is when nothing controls it but this controller manages some of
+// its fields: a Falco deleted with --cascade=orphan leaves its workload like that, and the pods of that
+// workload would run next to those of a new Falco of the same name.
+func generatedFor(workload client.Object, falco *instancev1alpha1.Falco) bool {
+	if metav1.GetControllerOf(workload) != nil {
+		return metav1.IsControlledBy(workload, falco)
+	}
+	// Relies on managedFields being present in the objects returned by r.Get, so the cache must not strip
+	// them (for example with cache.TransformStripManagedFields).
+	return slices.ContainsFunc(workload.GetManagedFields(), func(entry metav1.ManagedFieldsEntry) bool {
+		return entry.Manager == fieldManager
+	})
 }
 
 // computeAvailableCondition queries live deployment/daemonset state.

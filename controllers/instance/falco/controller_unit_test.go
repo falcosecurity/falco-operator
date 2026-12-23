@@ -474,6 +474,9 @@ func TestCleanupDualDeployments(t *testing.T) {
 				}
 				if tt.deleteErr != nil {
 					funcs.Delete = func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+						deleteOpts := (&client.DeleteOptions{}).ApplyOptions(opts)
+						require.NotNil(t, deleteOpts.Preconditions, "only the workload that was checked should be deleted")
+						assert.Equal(t, new(obj.GetUID()), deleteOpts.Preconditions.UID)
 						return tt.deleteErr
 					}
 				}
