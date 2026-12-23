@@ -438,6 +438,63 @@ func TestReconcile_SwitchFromDeploymentToDaemonSet(t *testing.T) {
 	assert.True(t, errors.IsNotFound(err), "Deployment should be deleted after type switch")
 }
 
+// TestReconcile_KeepsUnownedWorkload verifies that a workload of the other type with the name of the
+// Falco instance, but not created for it, survives while the instance gets its own workload.
+func TestReconcile_KeepsUnownedWorkload(t *testing.T) {
+	ctx := context.Background()
+	key := types.NamespacedName{Name: "test-unowned-workload", Namespace: testutil.TestNamespace}
+
+	labels := map[string]string{"app": "unrelated"}
+	unowned := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace},
+		Spec: appsv1.DeploymentSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: labels},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: labels},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "app:1"}}},
+			},
+		},
+	}
+	require.NoError(t, k8sClient.Create(ctx, unowned))
+	t.Cleanup(func() { _ = k8sClient.Delete(ctx, unowned) })
+
+	falco := createFalco(t, ctx, &instancev1alpha1.Falco{
+		ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace},
+		Spec:       instancev1alpha1.FalcoSpec{Type: new(resources.ResourceTypeDaemonSet)},
+	})
+	reconcileN(t, ctx, newTestReconciler(), falco.Name, 3)
+
+	deployment := &appsv1.Deployment{}
+	require.NoError(t, k8sClient.Get(ctx, key, deployment), "a Deployment not created for the instance should be kept")
+	assert.Equal(t, unowned.UID, deployment.UID)
+	assert.Empty(t, deployment.OwnerReferences)
+	require.NoError(t, k8sClient.Get(ctx, key, &appsv1.DaemonSet{}), "the instance should get its own DaemonSet")
+}
+
+// TestReconcile_DeletesOrphanedWorkload verifies that a workload of the other type left without a controller
+// by a Falco deleted with --cascade=orphan is deleted when a Falco of the same name is created.
+func TestReconcile_DeletesOrphanedWorkload(t *testing.T) {
+	ctx := context.Background()
+	key := types.NamespacedName{Name: "test-orphaned-workload", Namespace: testutil.TestNamespace}
+
+	// Applied the way the controller does, but without the owner reference.
+	previousFalco := &instancev1alpha1.Falco{ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace}}
+	orphan, err := generateApplyConfiguration(previousFalco, resources.ResourceTypeDaemonSet, "", "")
+	require.NoError(t, err)
+	require.NoError(t, k8sClient.Apply(ctx, client.ApplyConfigurationFromUnstructured(orphan), client.FieldOwner(fieldManager)))
+	t.Cleanup(func() { _ = k8sClient.Delete(ctx, orphan) })
+
+	falco := createFalco(t, ctx, &instancev1alpha1.Falco{
+		ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace},
+		Spec:       instancev1alpha1.FalcoSpec{Type: new(resources.ResourceTypeDeployment)},
+	})
+	reconcileN(t, ctx, newTestReconciler(), falco.Name, 3)
+
+	err = k8sClient.Get(ctx, key, &appsv1.DaemonSet{})
+	assert.True(t, errors.IsNotFound(err), "the orphaned DaemonSet should be deleted")
+	require.NoError(t, k8sClient.Get(ctx, key, &appsv1.Deployment{}), "the instance should get its own Deployment")
+}
+
 func applyConfigMap(t *testing.T, ctx context.Context, name string, data map[string]string) string {
 	t.Helper()
 	cm := builders.NewConfigMap().WithName(name).WithNamespace(testutil.TestNamespace).WithData(data).Build()
