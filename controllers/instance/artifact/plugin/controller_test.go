@@ -54,12 +54,14 @@ import (
 	"github.com/falcosecurity/falco-operator/controllers/instance/artifact/shared"
 	"github.com/falcosecurity/falco-operator/internal/pkg/artifact"
 	"github.com/falcosecurity/falco-operator/internal/pkg/artifactcache"
+	cachefake "github.com/falcosecurity/falco-operator/internal/pkg/artifactcache/fake"
 	"github.com/falcosecurity/falco-operator/internal/pkg/artifactserver"
 	"github.com/falcosecurity/falco-operator/internal/pkg/controllerhelper"
 	"github.com/falcosecurity/falco-operator/internal/pkg/index"
 	"github.com/falcosecurity/falco-operator/internal/pkg/oci/puller"
 	pullerfake "github.com/falcosecurity/falco-operator/internal/pkg/oci/puller/fake"
 	"github.com/falcosecurity/falco-operator/internal/testutil"
+	"github.com/falcosecurity/falco-operator/internal/testutil/testio"
 )
 
 const (
@@ -150,10 +152,10 @@ func TestReconcile_MissingCacheOwner(t *testing.T) {
 			for _, platform := range platforms {
 				path := artifactcache.BlobPath(cacheDir, string(artifact.KindPlugin), "repo:tag", testPluginDigest,
 					"linux", strings.TrimPrefix(platform, "linux-"))
-				require.NoError(t, r.cache.Store(path, []byte("retained content"), 0o644))
-				require.NoError(t, r.cache.Set(string(artifact.KindPlugin), testutil.TestNamespace, testPluginName, platform, path))
+				require.NoError(t, cachefake.WriteBlob(path, []byte("retained content"), 0o644))
+				require.NoError(t, cachefake.Reference(r.cache, string(artifact.KindPlugin), testutil.TestNamespace, testPluginName, platform, path))
 				if scenario == sharedBlob {
-					require.NoError(t, r.cache.Set(string(artifact.KindPlugin), testutil.TestNamespace, "other", platform, path))
+					require.NoError(t, cachefake.Reference(r.cache, string(artifact.KindPlugin), testutil.TestNamespace, "other", platform, path))
 				}
 				paths = append(paths, path)
 			}
@@ -259,11 +261,11 @@ func TestSetupWithManager_ReconcilesPersistedCacheOwners(t *testing.T) {
 			require.NoError(t, seed.Load())
 			missingPath := artifactcache.BlobPath(seed.Dir(), string(artifact.KindPlugin), "deleted:tag", testPluginDigest, "linux", "amd64")
 			sharedPath := artifactcache.BlobPath(seed.Dir(), string(artifact.KindPlugin), "shared:tag", testPluginDigest, "linux", "amd64")
-			require.NoError(t, seed.Store(missingPath, []byte("deleted content"), 0o644))
-			require.NoError(t, seed.Store(sharedPath, []byte("surviving content"), 0o644))
-			require.NoError(t, seed.Set(string(artifact.KindPlugin), tc.namespace, "missing", "linux-amd64", missingPath))
-			require.NoError(t, seed.Set(string(artifact.KindPlugin), tc.namespace, "missing-shared", "linux-amd64", sharedPath))
-			require.NoError(t, seed.Set(string(artifact.KindPlugin), tc.namespace, survivor.Name, "linux-amd64", sharedPath))
+			require.NoError(t, cachefake.WriteBlob(missingPath, []byte("deleted content"), 0o644))
+			require.NoError(t, cachefake.WriteBlob(sharedPath, []byte("surviving content"), 0o644))
+			require.NoError(t, cachefake.Reference(seed, string(artifact.KindPlugin), tc.namespace, "missing", "linux-amd64", missingPath))
+			require.NoError(t, cachefake.Reference(seed, string(artifact.KindPlugin), tc.namespace, "missing-shared", "linux-amd64", sharedPath))
+			require.NoError(t, cachefake.Reference(seed, string(artifact.KindPlugin), tc.namespace, survivor.Name, "linux-amd64", sharedPath))
 			cache := artifactcache.NewCache(seed.Dir(), artifactcache.WithEvictionGracePeriod(0))
 			require.NoError(t, cache.Load())
 			r := NewPluginAggregatorReconciler(mgr.GetClient(), scheme, events.NewFakeRecorder(100), cache)
@@ -595,14 +597,14 @@ func TestHandleDeletion_EvictsCacheEntries(t *testing.T) {
 
 	// An exclusively-referenced blob: gone once no node holds this Plugin any more.
 	ownBlob := filepath.Join(cacheDir, "blobs", "own")
-	require.NoError(t, r.cache.Store(ownBlob, []byte("x"), 0o755))
-	require.NoError(t, r.cache.Set(string(artifact.KindPlugin), testutil.TestNamespace, testPluginName, "linux-amd64", ownBlob))
+	require.NoError(t, cachefake.WriteBlob(ownBlob, []byte("x"), 0o755))
+	require.NoError(t, cachefake.Reference(r.cache, string(artifact.KindPlugin), testutil.TestNamespace, testPluginName, "linux-amd64", ownBlob))
 
 	// A blob shared with another CR: refcount drops but the file survives.
 	sharedBlob := filepath.Join(cacheDir, "blobs", "shared")
-	require.NoError(t, r.cache.Store(sharedBlob, []byte("y"), 0o755))
-	require.NoError(t, r.cache.Set(string(artifact.KindPlugin), testutil.TestNamespace, testPluginName, "linux-arm64", sharedBlob))
-	require.NoError(t, r.cache.Set(string(artifact.KindPlugin), testutil.TestNamespace, "other-plugin", "", sharedBlob))
+	require.NoError(t, cachefake.WriteBlob(sharedBlob, []byte("y"), 0o755))
+	require.NoError(t, cachefake.Reference(r.cache, string(artifact.KindPlugin), testutil.TestNamespace, testPluginName, "linux-arm64", sharedBlob))
+	require.NoError(t, cachefake.Reference(r.cache, string(artifact.KindPlugin), testutil.TestNamespace, "other-plugin", "", sharedBlob))
 
 	// No node lists or reports on this Plugin, so the deletion evicts the cache entries.
 	_, err := shared.HandleDeletion(context.Background(), r.aggregation(), plugin)
@@ -627,8 +629,8 @@ func TestHandleDeletion_NodesRemaining_DoesNotEvictCache(t *testing.T) {
 	r := newTestReconcilerWithCacheAndPuller(t, nil, cacheDir, plugin, pluginNode)
 
 	blobPath := filepath.Join(cacheDir, "blobs", "own")
-	require.NoError(t, r.cache.Store(blobPath, []byte("x"), 0o755))
-	require.NoError(t, r.cache.Set(string(artifact.KindPlugin), testutil.TestNamespace, testPluginName, "linux-amd64", blobPath))
+	require.NoError(t, cachefake.WriteBlob(blobPath, []byte("x"), 0o755))
+	require.NoError(t, cachefake.Reference(r.cache, string(artifact.KindPlugin), testutil.TestNamespace, testPluginName, "linux-amd64", blobPath))
 
 	_, err := shared.HandleDeletion(context.Background(), r.aggregation(), plugin)
 	require.NoError(t, err)
@@ -944,8 +946,8 @@ func TestFetchAndCacheBinaries_FastPath(t *testing.T) {
 	ref := artifact.ResolveReference(plugin.Spec.OCIArtifact)
 	const digest = testPluginDigest
 	blobPath := artifactcache.BlobPath(cacheDir, string(artifact.KindPlugin), ref, digest, "linux", "amd64")
-	require.NoError(t, r.cache.Store(blobPath, []byte("fake-plugin"), 0o755))
-	require.NoError(t, r.cache.Set(string(artifact.KindPlugin), testutil.TestNamespace, testPluginName, "linux-amd64", blobPath))
+	require.NoError(t, cachefake.WriteBlob(blobPath, []byte("fake-plugin"), 0o755))
+	require.NoError(t, cachefake.Reference(r.cache, string(artifact.KindPlugin), testutil.TestNamespace, testPluginName, "linux-amd64", blobPath))
 
 	plugin.Status.ArtifactMeta = &commonv1alpha1.ArtifactMeta{Digest: digest}
 
@@ -965,8 +967,7 @@ func TestFetchAndCacheBinaries_SlowPath(t *testing.T) {
 	cacheDir := t.TempDir()
 	plugin := newTestPlugin(withPluginOCI())
 
-	tarGz, err := pullerfake.MakeTarGz("plugin.so", []byte("plugin-binary-content"))
-	require.NoError(t, err)
+	tarGz := testio.TarGz(testio.TarEntry{Name: "plugin.so", Body: "plugin-binary-content"})
 
 	mockPuller := &pullerfake.MockOCIPuller{
 		ResolveDigestResult: testPluginDigest,
@@ -1006,8 +1007,7 @@ func TestFetchAndCacheBinaries_DeduplicatesPlatforms(t *testing.T) {
 	cacheDir := t.TempDir()
 	plugin := newTestPlugin(withPluginOCI())
 
-	tarGz, err := pullerfake.MakeTarGz("plugin.so", []byte("data"))
-	require.NoError(t, err)
+	tarGz := testio.TarGz(testio.TarEntry{Name: "plugin.so", Body: "data"})
 
 	mockPuller := &pullerfake.MockOCIPuller{
 		ResolveDigestResult: testPluginDigest,
@@ -1029,8 +1029,7 @@ func TestFetchAndCacheBinaries_MultiplePlatforms(t *testing.T) {
 	cacheDir := t.TempDir()
 	plugin := newTestPlugin(withPluginOCI())
 
-	tarGz, err := pullerfake.MakeTarGz("plugin.so", []byte("data"))
-	require.NoError(t, err)
+	tarGz := testio.TarGz(testio.TarEntry{Name: "plugin.so", Body: "data"})
 
 	mockPuller := &pullerfake.MockOCIPuller{
 		ResolveDigestResult: testPluginDigest,
@@ -1075,8 +1074,7 @@ func TestReconcile_NewNodesKeepResolvedRevision(t *testing.T) {
 		layers: make(map[string][]byte),
 	}
 	for _, arch := range []string{amd64Arch, arm64Arch} {
-		layer, err := pullerfake.MakeTarGz("plugin.so", []byte("revision A for "+arch))
-		require.NoError(t, err)
+		layer := testio.TarGz(testio.TarEntry{Name: "plugin.so", Body: "revision A for " + arch})
 		mockPuller.layers[arch] = layer
 	}
 	r := newTestReconcilerWithCacheAndPuller(t, mockPuller, t.TempDir(), plugin, node, testutil.NewTestFalco(), testutil.NewRunningFalcoPod())
@@ -1188,8 +1186,8 @@ func TestReconcile_CacheOwnershipSurvivesLastNodeRemoval(t *testing.T) {
 	r := newTestReconcilerWithCacheAndPuller(t, nil, cacheDir, plugin)
 	ref := artifact.ResolveReference(plugin.Spec.OCIArtifact)
 	blobPath := artifactcache.BlobPath(cacheDir, string(artifact.KindPlugin), ref, testPluginDigest, "linux", "amd64")
-	require.NoError(t, r.cache.Store(blobPath, []byte("previously-installed-plugin"), 0o755))
-	require.NoError(t, r.cache.Set(string(artifact.KindPlugin), plugin.Namespace, plugin.Name, "linux-amd64", blobPath))
+	require.NoError(t, cachefake.WriteBlob(blobPath, []byte("previously-installed-plugin"), 0o755))
+	require.NoError(t, cachefake.Reference(r.cache, string(artifact.KindPlugin), plugin.Namespace, plugin.Name, "linux-amd64", blobPath))
 
 	_, err = r.Reconcile(ctx, testutil.Request(testPluginName))
 	require.NoError(t, err)

@@ -18,24 +18,25 @@
 package fake
 
 import (
-	"archive/tar"
-	"bytes"
-	"compress/gzip"
 	"context"
-	"fmt"
 	"io"
+	"strings"
 
 	"oras.land/oras-go/v2/registry/remote/auth"
 
 	"github.com/falcosecurity/falco-operator/internal/pkg/oci/puller"
+	"github.com/falcosecurity/falco-operator/internal/testutil/testio"
 )
 
 var _ puller.Puller = (*MockOCIPuller)(nil)
 
 // MockOCIPuller implements puller.Puller for testing.
 type MockOCIPuller struct {
-	// Result is returned on a successful pull. Must be set when PullErr is nil.
+	// Result is returned on a successful pull. When it is nil, Pull serves a rulesfile holding
+	// RulesContent, at the digest the reference is pinned to.
 	Result *puller.RegistryResult
+	// RulesContent is the file of the rulesfile Pull serves when Result is nil.
+	RulesContent []byte
 	// PullErr is returned instead of pulling when set.
 	PullErr error
 	// AllowNilResult makes Pull return (nil, nil) when Result is nil.
@@ -58,20 +59,15 @@ type MockOCIPuller struct {
 	// ResolveDigestErr is returned by ResolveDigest when set.
 	ResolveDigestErr   error
 	ResolveDigestCalls []string
-
-	// ContentResult is returned by FetchContent when FetchContentErr is nil.
-	ContentResult []byte
-	// FetchContentErr is returned by FetchContent when set.
-	FetchContentErr   error
-	FetchContentCalls []string
 }
 
 // PullCall records the arguments of a Pull invocation.
 type PullCall struct {
-	Ref  string
-	OS   string
-	Arch string
-	Opts *puller.RegistryOptions
+	Ref   string
+	OS    string
+	Arch  string
+	Creds auth.CredentialFunc
+	Opts  *puller.RegistryOptions
 }
 
 // FetchConfig records the call and returns the preset config result.
@@ -92,18 +88,19 @@ func (m *MockOCIPuller) ResolveDigest(_ context.Context, ref string, _ auth.Cred
 	return m.ResolveDigestResult, nil
 }
 
-// FetchContent records the call and returns the preset content bytes.
-func (m *MockOCIPuller) FetchContent(_ context.Context, ref string, _ auth.CredentialFunc, _ *puller.RegistryOptions) ([]byte, error) {
-	m.FetchContentCalls = append(m.FetchContentCalls, ref)
-	if m.FetchContentErr != nil {
-		return nil, m.FetchContentErr
+// PulledRefs returns the reference of every Pull, in order.
+func (m *MockOCIPuller) PulledRefs() []string {
+	refs := make([]string, 0, len(m.PullCalls))
+	for _, call := range m.PullCalls {
+		refs = append(refs, call.Ref)
 	}
-	return m.ContentResult, nil
+	return refs
 }
 
-// Pull records the call, writes LayerContent to dst, and returns the preset result.
+// Pull records the call, writes LayerContent to dst and returns Result, or serves a rulesfile when
+// Result is nil.
 func (m *MockOCIPuller) Pull(ctx context.Context, ref, os, arch string, creds auth.CredentialFunc, opts *puller.RegistryOptions, dst io.Writer) (*puller.RegistryResult, error) {
-	m.PullCalls = append(m.PullCalls, PullCall{Ref: ref, OS: os, Arch: arch, Opts: opts})
+	m.PullCalls = append(m.PullCalls, PullCall{Ref: ref, OS: os, Arch: arch, Creds: creds, Opts: opts})
 	if m.PullErr != nil {
 		return nil, m.PullErr
 	}
@@ -111,36 +108,15 @@ func (m *MockOCIPuller) Pull(ctx context.Context, ref, os, arch string, creds au
 		if m.AllowNilResult {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("MockOCIPuller: Result is not set for ref %q", ref)
+		_, digest, _ := strings.Cut(ref, "@")
+		layer := testio.TarGz(testio.TarEntry{Name: "rules.yaml", Body: string(m.RulesContent)})
+		if _, err := dst.Write(layer); err != nil {
+			return nil, err
+		}
+		return &puller.RegistryResult{RootDigest: digest, Type: puller.Rulesfile}, nil
 	}
 	if _, err := dst.Write(m.LayerContent); err != nil {
 		return nil, err
 	}
 	return m.Result, nil
-}
-
-// MakeTarGz creates a minimal valid tar.gz archive containing a single file
-// with the given name and content. Useful for seeding mock pullers in tests.
-func MakeTarGz(filename string, content []byte) ([]byte, error) {
-	var buf bytes.Buffer
-	gw := gzip.NewWriter(&buf)
-	tw := tar.NewWriter(gw)
-
-	if err := tw.WriteHeader(&tar.Header{
-		Name: filename,
-		Mode: 0o644,
-		Size: int64(len(content)),
-	}); err != nil {
-		return nil, err
-	}
-	if _, err := tw.Write(content); err != nil {
-		return nil, err
-	}
-	if err := tw.Close(); err != nil {
-		return nil, err
-	}
-	if err := gw.Close(); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
 }

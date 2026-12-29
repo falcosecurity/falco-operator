@@ -17,11 +17,16 @@
 package filesystem
 
 import (
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/falcosecurity/falco-operator/internal/testutil/testio"
 )
 
 func TestOS_Glob_MatchesOnlyPatternInSameDirectory(t *testing.T) {
@@ -42,4 +47,59 @@ func TestOS_Glob_MatchesOnlyPatternInSameDirectory(t *testing.T) {
 	matches, err := fsys.Glob(filepath.Join(dir, "*.yaml"))
 	require.NoError(t, err)
 	require.Equal(t, []string{matching}, matches)
+}
+
+// A file is created as os.WriteFile creates one: with the mode asked for, less the umask.
+func TestOS_CreateTemp(t *testing.T) {
+	testio.Umask(t, 0o027)
+	dir := t.TempDir()
+
+	file, path, err := OS{}.CreateTemp(dir, "download.*.tmp", 0o755)
+	require.NoError(t, err)
+	_, err = file.Write([]byte("plugin"))
+	require.NoError(t, err)
+	require.NoError(t, file.Close())
+	_, other, err := OS{}.CreateTemp(dir, "download.*.tmp", 0o755)
+	require.NoError(t, err)
+
+	assert.NotEqual(t, path, other)
+	matched, err := filepath.Match(filepath.Join(dir, "download.*.tmp"), path)
+	require.NoError(t, err)
+	assert.True(t, matched)
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o750), info.Mode().Perm())
+	assert.EqualValues(t, 6, info.Size())
+}
+
+// The name of the file differs at every call. An error that names it would read differently every
+// time it is reported.
+func TestOS_CreateTempErrorsNameThePattern(t *testing.T) {
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "missing")
+
+	_, _, err := OS{}.CreateTemp(missing, "*.tmp", 0o644)
+
+	require.ErrorIs(t, err, fs.ErrNotExist)
+	assert.Equal(t, "open "+filepath.Join(missing, "*.tmp")+": no such file or directory", err.Error())
+
+	file, _, err := OS{}.CreateTemp(dir, "*.tmp", 0o644)
+	require.NoError(t, err)
+	require.NoError(t, file.Close())
+	_, err = file.Write([]byte("late"))
+	assert.Equal(t, "write "+filepath.Join(dir, "*.tmp")+": file already closed", err.Error())
+	assert.Equal(t, "close "+filepath.Join(dir, "*.tmp")+": file already closed", file.Close().Error())
+
+	// An error that names no file is reported as it is.
+	_, err = tempFile{}.Write(nil)
+	require.ErrorIs(t, err, os.ErrInvalid)
+}
+
+func TestWithoutPaths(t *testing.T) {
+	dir := t.TempDir()
+	err := os.Rename(filepath.Join(dir, "missing"), filepath.Join(dir, "there"))
+
+	assert.Equal(t, "no such file or directory", WithoutPaths(err).Error())
+	require.ErrorIs(t, WithoutPaths(err), fs.ErrNotExist)
+	assert.Equal(t, io.EOF, WithoutPaths(io.EOF))
 }

@@ -187,10 +187,12 @@ func (n *Node) fetchSource(ctx context.Context, info *artifact.KindInfo, key art
 		return artifact.StoreActionUnchanged, nil
 	}
 
+	// Downloaded to a file before anything is locked: it can be large, and take a while.
 	fetched, err := n.fetcher.FetchOCI(ctx, n.namespace, key.Name, info.Kind, input.ExpectedDigest)
 	if err != nil {
 		return artifact.StoreActionNone, err
 	}
+	defer fetched.Discard()
 	action, err := n.storeSource(ctx, info, key, medium, want, fetched)
 	if err != nil {
 		return action, err

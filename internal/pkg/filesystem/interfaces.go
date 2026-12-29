@@ -26,7 +26,9 @@ type FileSystem interface {
 	Stat(name string) (fs.FileInfo, error)
 	ReadFile(name string) ([]byte, error)
 	MkdirAll(path string, perm fs.FileMode) error
-	WriteFile(name string, data []byte, perm fs.FileMode) error
+	// CreateTemp creates a file of its own in dir for writing, with the given permissions, and returns
+	// it with its path. The first "*" of pattern is where the name of the file differs from every other.
+	CreateTemp(dir, pattern string, perm fs.FileMode) (file io.WriteCloser, path string, err error)
 	Remove(name string) error
 	Rename(oldpath, newpath string) error
 	Open(name string) (io.ReadCloser, error)

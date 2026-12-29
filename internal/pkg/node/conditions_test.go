@@ -30,6 +30,8 @@ import (
 	artifactv1alpha1 "github.com/falcosecurity/falco-operator/api/artifact/v1alpha1"
 	commonv1alpha1 "github.com/falcosecurity/falco-operator/api/common/v1alpha1"
 	"github.com/falcosecurity/falco-operator/internal/pkg/artifact"
+	compatfake "github.com/falcosecurity/falco-operator/internal/pkg/compat/fake"
+	fsfake "github.com/falcosecurity/falco-operator/internal/pkg/filesystem/fake"
 	"github.com/falcosecurity/falco-operator/internal/testutil"
 )
 
@@ -129,5 +131,38 @@ func TestApplyArtifact_HasAFlowForEveryRegisteredKind(t *testing.T) {
 		if err != nil {
 			assert.NotContains(t, err.Error(), "does not install", "kind %s", info.Kind)
 		}
+	}
+}
+
+// An artifact that could not be fetched, or could not be written to disk, is not installed, and
+// nothing of it is left on disk.
+func TestApplySources_AFailedInstallLeavesNothingOnDisk(t *testing.T) {
+	for name, tc := range map[string]struct {
+		fail    func(*Node, *fsfake.MockFileSystem)
+		wantErr string
+	}{
+		"no room on disk": {
+			fail:    func(_ *Node, fs *fsfake.MockFileSystem) { fs.WriteErr = errors.New("no space left on device") },
+			wantErr: "no space left on device",
+		},
+		"failed download": {
+			fail:    func(n *Node, _ *fsfake.MockFileSystem) { n.fetcher = failingOCIFetcher{ArtifactFetcher: n.fetcher} },
+			wantErr: "registry unreachable",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fs := fsfake.NewMockFileSystem()
+			n := newTestNodeOver(&artifact.LocalStore{FS: fs, Dirs: artifact.DefaultArtifactDirs()}, compatfake.NewMockVersionsFetcher(nil))
+			tc.fail(n, fs)
+			plugin := withBinary(testPlugin("plugin-cr"), "binary")
+			status := &artifactv1alpha1.NodeArtifactStatus{}
+
+			err := n.ApplyArtifact(t.Context(), plugin, status)
+
+			require.ErrorContains(t, err, tc.wantErr)
+			assert.Nil(t, n.FindInstalled(artifact.RefOf(artifact.KindPlugin, plugin), artifact.MediumOCI))
+			assert.Empty(t, fs.Files)
+			assert.Empty(t, status.InstalledArtifacts)
+		})
 	}
 }

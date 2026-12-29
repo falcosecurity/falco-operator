@@ -18,10 +18,9 @@ package artifact
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"path/filepath"
 
@@ -65,7 +64,9 @@ type ArtifactStore interface {
 	Remove(ctx context.Context, installed []artifactv1alpha1.InstalledArtifact) error
 
 	// ScanAll discovers every artifact file on disk for kind, grouped by artifact name,
-	// by listing the type's directory and parsing each filename. See scan.go's doc comment.
+	// by listing the type's directory and parsing each filename, and removes the downloads a
+	// previous process left unfinished. It must not be called while anything is being fetched or
+	// stored. See scan.go's doc comment.
 	ScanAll(ctx context.Context, kind Kind) (map[string][]artifactv1alpha1.InstalledArtifact, error)
 
 	// Read returns the installed bytes at path, including not-found and I/O errors.
@@ -110,14 +111,17 @@ func (s *LocalStore) Store(ctx context.Context, current *File, name string, arti
 	// Priority rename: content is the same but the file needs to move.
 	priorityChanged := current != nil && current.ContentHash == result.ContentHash && current.Path != newPath
 
-	tmpPath := StagingPath(newPath)
-	if err := s.FS.MkdirAll(filepath.Dir(tmpPath), 0o700); err != nil {
-		return StoreActionNone, nil, fmt.Errorf("create artifact staging directory: %w", err)
-	}
-	if err := s.FS.WriteFile(tmpPath, result.Content, result.Perm); err != nil {
-		logger.Error(err, "unable to write artifact temp file", "tmp", tmpPath)
-		_ = s.FS.Remove(tmpPath)
-		return StoreActionNone, nil, err
+	// Content that was not downloaded is staged here, now that it is known not to be installed already.
+	tmpPath := result.StagedPath
+	if tmpPath == "" {
+		tmpPath, err = stageFile(s.FS, s.Dirs, kind, func(dst io.Writer) error {
+			_, err := dst.Write(result.Content)
+			return err
+		})
+		if err != nil {
+			logger.Error(err, "unable to write artifact temp file")
+			return StoreActionNone, nil, err
+		}
 	}
 	// Move the existing file first to avoid leaving two active copies.
 	var relocated *File
@@ -133,6 +137,8 @@ func (s *LocalStore) Store(ctx context.Context, current *File, name string, arti
 	if err := s.FS.Rename(tmpPath, newPath); err != nil {
 		logger.Error(err, "unable to rename artifact to final path", "tmp", tmpPath, "final", newPath)
 		_ = s.FS.Remove(tmpPath)
+		// Without the name of the staged file, which differs at every attempt.
+		err = fmt.Errorf("put artifact at %s: %w", newPath, filesystem.WithoutPaths(err))
 		if relocated != nil {
 			return StoreActionPriorityChanged, relocated, err
 		}
@@ -158,21 +164,66 @@ func (s *LocalStore) Store(ctx context.Context, current *File, name string, arti
 	return StoreActionUpdated, newFile, nil
 }
 
+// stageFile creates a staged file for an artifact of kind, with what write writes to it and the mode
+// of its kind, and returns its path. It leaves no file behind when it fails.
+func stageFile(fsys filesystem.FileSystem, dirs ArtifactDirs, kind Kind, write func(dst io.Writer) error) (string, error) {
+	info, err := InfoForKind(kind)
+	if err != nil {
+		return "", err
+	}
+	pattern := StagingPattern(info.Dir(dirs))
+	if err := fsys.MkdirAll(filepath.Dir(pattern), 0o700); err != nil {
+		return "", fmt.Errorf("create artifact staging directory: %w", err)
+	}
+	file, path, err := fsys.CreateTemp(filepath.Dir(pattern), filepath.Base(pattern), info.Perm)
+	if err != nil {
+		return "", err
+	}
+	err = write(file)
+	// A file that cannot be closed was not written in full.
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = fsys.Remove(path)
+		return "", err
+	}
+	return path, nil
+}
+
+// discardStaged removes the staged files of the artifacts of a kind. A file that cannot be removed
+// only wastes space, so it is logged and left there.
+func (s *LocalStore) discardStaged(ctx context.Context, info *KindInfo) {
+	dir := info.Dir(s.Dirs)
+	if dir == "" {
+		return // a relative pattern would look in the working directory
+	}
+	leftovers, err := s.FS.Glob(StagingPattern(dir))
+	if err != nil {
+		log.FromContext(ctx).Error(err, "unable to list leftover staged artifacts", "kind", info.Kind)
+		return
+	}
+	for _, path := range leftovers {
+		if err := s.FS.Remove(path); err != nil {
+			log.FromContext(ctx).Error(err, "unable to remove leftover staged artifact", "path", path)
+		}
+	}
+}
+
 // Verify returns true if the on-disk file at f.Path exists and its SHA-256 matches f.ContentHash.
 // Returns false (nil error) when f is nil, the file is absent, or the hash does not match.
 func (s *LocalStore) Verify(_ context.Context, f *File) (bool, error) {
 	if f == nil {
 		return false, nil
 	}
-	data, err := s.FS.ReadFile(f.Path)
+	hash, err := s.hashFile(f.Path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return false, nil
 		}
 		return false, err
 	}
-	h := sha256.Sum256(data)
-	return hex.EncodeToString(h[:]) == f.ContentHash, nil
+	return hash == f.ContentHash, nil
 }
 
 // Read reads an installed artifact without interpreting its content.
@@ -290,9 +341,10 @@ func UpdateInstalledSpecHash(artifacts *[]artifactv1alpha1.InstalledArtifact, me
 	}
 }
 
-// StagingPath is where Store writes the content for path before renaming it into place. Falco loads every
-// regular file in config.d, regardless of its extension, so the content is staged in a subdirectory on the
-// same filesystem, outside its directory scan, rather than next to path.
-func StagingPath(path string) string {
-	return filepath.Join(filepath.Dir(path), ".tmp", filepath.Base(path)+".tmp")
+// StagingPattern matches the files staged for the artifacts in dir: what will be an artifact is
+// written to one of them, and renamed into place once it is complete. Falco loads every regular file
+// in config.d, regardless of its extension, so they are in a subdirectory on the same filesystem,
+// outside its directory scan, rather than in dir.
+func StagingPattern(dir string) string {
+	return filepath.Join(dir, ".tmp", "*.tmp")
 }

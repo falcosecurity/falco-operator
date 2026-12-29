@@ -64,7 +64,7 @@ func (f *FakeFetcher) FetchOCI(_ context.Context, _, _ string, _ artifact.Kind, 
 	if content == nil {
 		content = []byte("mock-oci-content")
 	}
-	return artifact.FetchResult{Content: content, ContentHash: SHA256Hex(content), Perm: 0o755}, nil
+	return artifact.FetchResult{Content: content, ContentHash: SHA256Hex(content)}, nil
 }
 
 func (f *FakeFetcher) FetchInline(ctx context.Context, content []byte) (artifact.FetchResult, error) {

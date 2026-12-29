@@ -40,7 +40,7 @@ func TestCache_Sweep(t *testing.T) {
 			setup: func(t *testing.T, dir string, c *Cache) string {
 				t.Helper()
 				blobPath := filepath.Join(dir, "blobs", "orphan-old")
-				require.NoError(t, c.Store(blobPath, []byte("x"), 0o755))
+				require.NoError(t, store(blobPath, []byte("x"), 0o755))
 				old := time.Now().Add(-time.Hour)
 				require.NoError(t, os.Chtimes(blobPath, old, old))
 				return blobPath
@@ -53,7 +53,7 @@ func TestCache_Sweep(t *testing.T) {
 			setup: func(t *testing.T, dir string, c *Cache) string {
 				t.Helper()
 				blobPath := filepath.Join(dir, "blobs", "orphan-fresh")
-				require.NoError(t, c.Store(blobPath, []byte("x"), 0o755))
+				require.NoError(t, store(blobPath, []byte("x"), 0o755))
 				return blobPath
 			},
 			wantRemoved: 0,
@@ -64,10 +64,10 @@ func TestCache_Sweep(t *testing.T) {
 			setup: func(t *testing.T, dir string, c *Cache) string {
 				t.Helper()
 				blobPath := filepath.Join(dir, "blobs", "referenced")
-				require.NoError(t, c.Store(blobPath, []byte("x"), 0o755))
+				require.NoError(t, store(blobPath, []byte("x"), 0o755))
 				old := time.Now().Add(-time.Hour)
 				require.NoError(t, os.Chtimes(blobPath, old, old))
-				require.NoError(t, c.Set("Plugin", "ns", "json", "", blobPath))
+				require.NoError(t, reference(c, "Plugin", "ns", "json", "", blobPath))
 				return blobPath
 			},
 			wantRemoved: 0,
@@ -121,7 +121,7 @@ func TestCache_Sweep_RemovesNowEmptyRefDirectory(t *testing.T) {
 	require.NoError(t, c.Load())
 
 	blobPath := BlobPath(dir, "Plugin", "orphan-ref", "sha256:old", "linux", "amd64")
-	require.NoError(t, c.Store(blobPath, []byte("x"), 0o755))
+	require.NoError(t, store(blobPath, []byte("x"), 0o755))
 	old := time.Now().Add(-time.Hour)
 	require.NoError(t, os.Chtimes(blobPath, old, old))
 
@@ -141,11 +141,11 @@ func TestCache_Sweep_RefDirectorySurvivesWithSiblingBlob(t *testing.T) {
 	// Same ref, two digests: one orphaned and old, one still referenced.
 	orphan := BlobPath(dir, "Plugin", "shared-ref", "sha256:old", "linux", "amd64")
 	kept := BlobPath(dir, "Plugin", "shared-ref", "sha256:new", "linux", "amd64")
-	require.NoError(t, c.Store(orphan, []byte("x"), 0o755))
-	require.NoError(t, c.Store(kept, []byte("y"), 0o755))
+	require.NoError(t, store(orphan, []byte("x"), 0o755))
+	require.NoError(t, store(kept, []byte("y"), 0o755))
 	old := time.Now().Add(-time.Hour)
 	require.NoError(t, os.Chtimes(orphan, old, old))
-	require.NoError(t, c.Set("Plugin", "ns", "json", "linux-amd64", kept))
+	require.NoError(t, reference(c, "Plugin", "ns", "json", "linux-amd64", kept))
 
 	removed, err := c.Sweep(context.Background())
 	require.NoError(t, err)
@@ -200,7 +200,7 @@ func TestSweeper_Start(t *testing.T) {
 	require.NoError(t, c.Load())
 
 	blobPath := filepath.Join(dir, "blobs", "orphan")
-	require.NoError(t, c.Store(blobPath, []byte("x"), 0o755))
+	require.NoError(t, store(blobPath, []byte("x"), 0o755))
 	old := time.Now().Add(-time.Hour)
 	require.NoError(t, os.Chtimes(blobPath, old, old))
 
@@ -234,10 +234,10 @@ func TestSweeper_Start_DeferredEviction(t *testing.T) {
 
 	oldBlob := filepath.Join(dir, "blobs", "v1")
 	newBlob := filepath.Join(dir, "blobs", "v2")
-	require.NoError(t, c.Store(oldBlob, []byte("v1"), 0o755))
-	require.NoError(t, c.Store(newBlob, []byte("v2"), 0o755))
-	require.NoError(t, c.Set("Rulesfile", "ns", "rules", "", oldBlob))
-	require.NoError(t, c.Set("Rulesfile", "ns", "rules", "", newBlob)) // dereferences oldBlob
+	require.NoError(t, store(oldBlob, []byte("v1"), 0o755))
+	require.NoError(t, store(newBlob, []byte("v2"), 0o755))
+	require.NoError(t, reference(c, "Rulesfile", "ns", "rules", "", oldBlob))
+	require.NoError(t, reference(c, "Rulesfile", "ns", "rules", "", newBlob)) // dereferences oldBlob
 
 	_, err := os.Stat(oldBlob)
 	require.NoError(t, err, "dereferenced blob must survive immediately, pending its grace period")
@@ -286,8 +286,9 @@ func TestRemoveOrphansLocked_SkipsReReferenced(t *testing.T) {
 	assert.NoError(t, err, "re-referenced blob must survive")
 }
 
-// TestRemoveOrphansLocked_SkipsFreshlyRewrittenCandidate covers the Store-to-Set window when
-// Sweep discovered an old orphan immediately before a reconciler rewrote the same digest path.
+// TestRemoveOrphansLocked_SkipsFreshlyRewrittenCandidate covers the window between putting a blob in
+// place and referencing it, when Sweep discovered an old orphan immediately before a reconciler
+// rewrote the same digest path.
 func TestRemoveOrphansLocked_SkipsFreshlyRewrittenCandidate(t *testing.T) {
 	dir := t.TempDir()
 	c := NewCache(dir)
@@ -302,7 +303,7 @@ func TestRemoveOrphansLocked_SkipsFreshlyRewrittenCandidate(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, candidates, blobPath)
 
-	require.NoError(t, c.Store(blobPath, []byte("fresh content"), 0o755))
+	require.NoError(t, store(blobPath, []byte("fresh content"), 0o755))
 	c.mu.Lock()
 	removed := c.removeOrphansLocked(logr.Discard(), candidates)
 	c.mu.Unlock()

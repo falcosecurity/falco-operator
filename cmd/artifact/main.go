@@ -50,6 +50,7 @@ import (
 	"github.com/falcosecurity/falco-operator/internal/pkg/compat"
 	"github.com/falcosecurity/falco-operator/internal/pkg/controllerhelper"
 	"github.com/falcosecurity/falco-operator/internal/pkg/envutil"
+	"github.com/falcosecurity/falco-operator/internal/pkg/filesystem"
 	"github.com/falcosecurity/falco-operator/internal/pkg/index"
 	"github.com/falcosecurity/falco-operator/internal/pkg/logging"
 	"github.com/falcosecurity/falco-operator/internal/pkg/node"
@@ -366,11 +367,16 @@ func main() {
 		}
 	}
 
+	// A download is written next to where it is installed, so the fetcher and the node are given the
+	// same directories.
+	artifactDirs := artifact.DefaultArtifactDirs()
 	artifactFetcher := &artifact.Fetcher{
 		ServerURL:  artifactServerURL,
 		HTTPClient: artifact.NewHTTPClient(artifactDownloadTimeout, artifactClientCertWatcher, artifactCAWatcher),
 		K8sClient:  mgr.GetClient(),
 		NodeName:   nodeName,
+		FS:         filesystem.NewOSFileSystem(),
+		Dirs:       artifactDirs,
 	}
 
 	// falcoNode models this node: the artifacts installed on it, the dependency tree they form,
@@ -392,6 +398,7 @@ func main() {
 		ReloadControlSocket: falcoReloadSocket,
 		ReloadCooldown:      falcoReloadCooldown,
 		Fetcher:             artifactFetcher,
+		Dirs:                artifactDirs,
 		Recorder:            mgr.GetEventRecorder("artifact-node/" + nodeName),
 		// Whether unmet requirements block an install is the node's policy: every reconciler reads it there.
 		EnforceRequirements: enforceRequirements,

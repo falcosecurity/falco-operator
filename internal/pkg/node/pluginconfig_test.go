@@ -946,9 +946,9 @@ func TestNode_RestorePluginsConfig_HandlesMissingCorruptAndFailedIO(t *testing.T
 			case readFailure:
 				fs.ReadErrFor = map[string]error{file.Path: ioErr}
 			case writeFailure:
-				fs.WriteErrFor = map[string]error{artifact.StagingPath(file.Path): ioErr}
+				fs.WriteErrFor = map[string]error{artifact.StagingPattern(filepath.Dir(file.Path)): ioErr}
 			case renameFailure:
-				fs.RenameErrFor = map[string]error{artifact.StagingPath(file.Path): ioErr}
+				fs.RenameErrFor = map[string]error{artifact.StagingPattern(filepath.Dir(file.Path)): ioErr}
 			}
 
 			err = after.restorePluginsConfig(ctx, nil)
@@ -971,7 +971,7 @@ func TestNode_RestorePluginsConfig_HandlesMissingCorruptAndFailedIO(t *testing.T
 			assert.Empty(t, after.pluginsConfig.Configs)
 			assert.Empty(t, after.pluginsConfig.LoadPlugins)
 			assert.Empty(t, after.ownersLocked())
-			assert.NotContains(t, fs.Files, artifact.StagingPath(file.Path))
+			assertNothingStaged(t, fs, file.Path)
 			assert.Contains(t, string(fs.Files[file.Path]), "plugins: []")
 			intact, err := after.Verify(ctx, after.pluginsConfigFile)
 			require.NoError(t, err)
@@ -1007,7 +1007,7 @@ func TestNode_PluginConfigWriteFailurePreservesCommittedState(t *testing.T) {
 			_, file, err := m.AddPluginConfig(ctx, plugin)
 			require.NoError(t, err)
 			before := string(fs.Files[file.Path])
-			fs.WriteErrFor = map[string]error{artifact.StagingPath(file.Path): fmt.Errorf("disk full")}
+			fs.WriteErrFor = map[string]error{artifact.StagingPattern(filepath.Dir(file.Path)): fmt.Errorf("disk full")}
 			switch operation {
 			case removeOperation:
 				err = m.RemovePluginConfig(ctx, plugin)
@@ -1122,7 +1122,6 @@ func TestNode_RemovePluginPreservesEquivalentLibraryPaths(t *testing.T) {
 			fetcher := &artifact.Fetcher{}
 			content, err := fetcher.FetchInline(ctx, []byte("shared binary"))
 			require.NoError(t, err)
-			content.Perm = testutil.MustPermFor(t, artifact.KindPlugin)
 			info, err := artifact.InfoForKind(artifact.KindPlugin)
 			require.NoError(t, err)
 			key := artifact.RefOf(artifact.KindPlugin, plugin)

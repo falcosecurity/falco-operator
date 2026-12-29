@@ -17,12 +17,13 @@
 package puller
 
 import (
-	"archive/tar"
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -43,6 +44,8 @@ import (
 	"oras.land/oras-go/v2/registry/remote/auth"
 	"oras.land/oras-go/v2/registry/remote/errcode"
 	"oras.land/oras-go/v2/registry/remote/retry"
+
+	"github.com/falcosecurity/falco-operator/internal/testutil/testio"
 )
 
 type memoryDescriptorFetcher map[string][]byte
@@ -111,6 +114,50 @@ func TestResolveConfigDescriptor_IndexRequiresPlatformManifest(t *testing.T) {
 	require.EqualError(t, err, `image index for "registry.example/plugin:1" has no platform manifests`)
 }
 
+// tamperedRegistry serves what handler serves, after alter has changed what it wants of each response.
+func tamperedRegistry(t *testing.T, handler http.Handler, alter func(r *http.Request, response *httptest.ResponseRecorder)) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, r)
+		alter(r, response)
+		maps.Copy(w.Header(), response.Header())
+		w.WriteHeader(response.Code)
+		_, _ = w.Write(response.Body.Bytes())
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+// serveBlobs serves blobs by digest, as a registry does. index, when set, is the digest of the blob
+// that is an image index, which the tag "latest" points to; every other blob is served as a manifest.
+func serveBlobs(t *testing.T, blobs memoryDescriptorFetcher, index string) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		digest := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+		if digest == "latest" {
+			digest = index
+		}
+		body, ok := blobs[digest]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		mediaType := v1.MediaTypeImageManifest
+		if digest == index {
+			mediaType = v1.MediaTypeImageIndex
+		}
+		w.Header().Set("Content-Type", mediaType)
+		w.Header().Set("Content-Length", fmt.Sprint(len(body)))
+		w.Header().Set("Docker-Content-Digest", digest)
+		if r.Method == http.MethodGet {
+			_, _ = w.Write(body)
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
 func TestFetchConfig_RejectsContentDigestMismatch(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -124,18 +171,11 @@ func TestFetchConfig_RejectsContentDigestMismatch(t *testing.T) {
 			handler, digest := testRegistryHandler(t)
 			var alterContent atomic.Bool
 			alterContent.Store(true)
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				response := httptest.NewRecorder()
-				handler.ServeHTTP(response, r)
-				body := response.Body.Bytes()
+			server := tamperedRegistry(t, handler, func(r *http.Request, response *httptest.ResponseRecorder) {
 				if alterContent.Load() && r.Method == http.MethodGet && response.Header().Get("Content-Type") == FalcoRulesfileConfigMediaType {
-					body = bytes.ReplaceAll(body, []byte(tc.original), []byte(tc.replacement))
+					response.Body = bytes.NewBuffer(bytes.ReplaceAll(response.Body.Bytes(), []byte(tc.original), []byte(tc.replacement)))
 				}
-				maps.Copy(w.Header(), response.Header())
-				w.WriteHeader(response.Code)
-				_, _ = w.Write(body)
-			}))
-			t.Cleanup(server.Close)
+			})
 			ref := strings.TrimPrefix(server.URL, "http://") + "/test/rules@" + digest
 			puller := NewOciPuller(nil)
 			options := &RegistryOptions{PlainHTTP: true}
@@ -151,6 +191,71 @@ func TestFetchConfig_RejectsContentDigestMismatch(t *testing.T) {
 			assert.Equal(t, digest, resolved)
 		})
 	}
+}
+
+func TestPull_RejectsLayerDigestMismatch(t *testing.T) {
+	handler, digest := testRegistryHandler(t)
+	server := tamperedRegistry(t, handler, func(r *http.Request, response *httptest.ResponseRecorder) {
+		if r.Method == http.MethodGet && response.Header().Get("Content-Type") == FalcoRulesfileLayerMediaType {
+			body := response.Body.Bytes()
+			body[len(body)-1] ^= 0xff
+		}
+	})
+	ref := strings.TrimPrefix(server.URL, "http://") + "/test/rules@" + digest
+
+	result, err := NewOciPuller(nil).Pull(t.Context(), ref, "linux", "amd64", nil, &RegistryOptions{PlainHTTP: true}, io.Discard)
+
+	require.ErrorIs(t, err, orascontent.ErrMismatchedDigest)
+	require.ErrorContains(t, err, "unable to read layer for "+ref)
+	assert.Nil(t, result)
+}
+
+func TestManifestFromDesc_RejectsManifestWithoutLayers(t *testing.T) {
+	blobs := memoryDescriptorFetcher{}
+	desc := blobs.addJSON(t, v1.MediaTypeImageManifest, v1.Manifest{
+		Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: v1.MediaTypeImageManifest,
+	})
+
+	_, err := manifestFromDesc(t.Context(), blobs, &desc)
+
+	require.ErrorContains(t, err, "no layers in manifest")
+}
+
+func TestPull_SelectsPlatformOfIndex(t *testing.T) {
+	blobs := memoryDescriptorFetcher{}
+	add := func(mediaType string, body []byte) v1.Descriptor {
+		desc := descriptorForContent(mediaType, body)
+		blobs[desc.Digest.String()] = body
+		return desc
+	}
+	arches := []string{"amd64", "arm64"}
+	manifests := make([]v1.Descriptor, 0, len(arches))
+	for _, arch := range arches {
+		manifest := blobs.addJSON(t, v1.MediaTypeImageManifest, v1.Manifest{
+			Versioned: specs.Versioned{SchemaVersion: 2},
+			MediaType: v1.MediaTypeImageManifest,
+			Config:    add(FalcoPluginConfigMediaType, []byte(`{"name":"`+arch+`"}`)),
+			Layers:    []v1.Descriptor{add(FalcoPluginLayerMediaType, []byte("plugin for "+arch))},
+		})
+		manifest.Platform = &v1.Platform{OS: "linux", Architecture: arch}
+		manifests = append(manifests, manifest)
+	}
+	root := blobs.addJSON(t, v1.MediaTypeImageIndex, v1.Index{
+		Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: v1.MediaTypeImageIndex, Manifests: manifests,
+	})
+	server := serveBlobs(t, blobs, root.Digest.String())
+	ref := strings.TrimPrefix(server.URL, "http://") + "/test/plugin:latest"
+	options := &RegistryOptions{PlainHTTP: true}
+
+	var layer bytes.Buffer
+	result, err := NewOciPuller(nil).Pull(t.Context(), ref, "linux", "arm64", nil, options, &layer)
+	require.NoError(t, err)
+	assert.Equal(t, "plugin for arm64", layer.String())
+	assert.Equal(t, root.Digest.String(), result.RootDigest)
+	assert.Equal(t, manifests[1].Digest.String(), result.Digest)
+
+	_, err = NewOciPuller(nil).Pull(t.Context(), ref, "linux", "s390x", nil, options, io.Discard)
+	require.ErrorContains(t, err, "linux/s390x")
 }
 
 func TestFetchBytes_VerifiesDescriptor(t *testing.T) {
@@ -178,6 +283,27 @@ func TestFetchBytes_VerifiesDescriptor(t *testing.T) {
 			assert.Equal(t, data, got)
 		})
 	}
+}
+
+func TestFetchBytes_LimitsMetadataSize(t *testing.T) {
+	t.Run("largest allowed", func(t *testing.T) {
+		data := make([]byte, maxMetadataBytes)
+		desc := descriptorForContent(v1.MediaTypeImageManifest, data)
+
+		got, err := fetchBytes(t.Context(), memoryDescriptorFetcher{desc.Digest.String(): data}, &desc)
+
+		require.NoError(t, err)
+		require.Len(t, got, maxMetadataBytes)
+	})
+	t.Run("one byte more", func(t *testing.T) {
+		desc := descriptorForContent(v1.MediaTypeImageManifest, []byte("{}"))
+		fetcher := memoryDescriptorFetcher{desc.Digest.String(): []byte("{}")}
+		desc.Size = maxMetadataBytes + 1
+
+		_, err := fetchBytes(t.Context(), fetcher, &desc)
+
+		require.ErrorContains(t, err, "allowed for metadata")
+	})
 }
 
 type testReadCloser struct {
@@ -223,7 +349,7 @@ func TestReadAndClose_ErrorPrecedence(t *testing.T) {
 }
 
 func TestRegistryCredentialIsolation(t *testing.T) {
-	for _, operation := range []string{"Pull", "FetchConfig", "ResolveDigest", "FetchContent"} {
+	for _, operation := range []string{"Pull", "FetchConfig", "ResolveDigest", "PullFile"} {
 		t.Run(operation, func(t *testing.T) {
 			handler, digest := testRegistryHandler(t)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -257,7 +383,7 @@ func TestRegistryCredentialIsolation(t *testing.T) {
 }
 
 func TestRegistryTLSIsolation(t *testing.T) {
-	for _, operation := range []string{"Pull", "FetchConfig", "ResolveDigest", "FetchContent"} {
+	for _, operation := range []string{"Pull", "FetchConfig", "ResolveDigest", "PullFile"} {
 		t.Run(operation, func(t *testing.T) {
 			handler, digest := testRegistryHandler(t)
 			server := httptest.NewUnstartedServer(handler)
@@ -315,18 +441,15 @@ const testRegistryRules = "- required_engine_version: 0.0.1\n"
 // testRegistryHandler serves a real OCI manifest, config and compressed rules layer.
 func testRegistryHandler(t *testing.T) (handler http.Handler, rootDigest string) {
 	t.Helper()
-	var compressed bytes.Buffer
-	gzipWriter := gzip.NewWriter(&compressed)
-	tarWriter := tar.NewWriter(gzipWriter)
-	require.NoError(t, tarWriter.WriteHeader(&tar.Header{Name: "rules.yaml", Mode: 0o644, Size: int64(len(testRegistryRules))}))
-	_, err := io.WriteString(tarWriter, testRegistryRules)
-	require.NoError(t, err)
-	require.NoError(t, tarWriter.Close())
-	require.NoError(t, gzipWriter.Close())
+	return testRegistryHandlerFor(t, testio.TarGz(testio.TarEntry{Name: "rules.yaml", Body: testRegistryRules}))
+}
 
+// testRegistryHandlerFor serves a real OCI manifest and config, with layerContent as the rules layer.
+func testRegistryHandlerFor(t *testing.T, layerContent []byte) (handler http.Handler, rootDigest string) {
+	t.Helper()
 	content := memoryDescriptorFetcher{}
-	layer := descriptorForContent(FalcoRulesfileLayerMediaType, compressed.Bytes())
-	content[layer.Digest.String()] = compressed.Bytes()
+	layer := descriptorForContent(FalcoRulesfileLayerMediaType, layerContent)
+	content[layer.Digest.String()] = layerContent
 	config := content.addJSON(t, FalcoRulesfileConfigMediaType, ArtifactConfig{Name: "test-rules", Version: "1.0.0"})
 	manifest := content.addJSON(t, v1.MediaTypeImageManifest, v1.Manifest{
 		Versioned: specs.Versioned{SchemaVersion: 2},
@@ -392,16 +515,212 @@ func runRegistryOperation(ctx context.Context, operation, ref string, creds auth
 		if digest != wantDigest {
 			return fmt.Errorf("unexpected digest %s", digest)
 		}
-	case "FetchContent":
-		content, err := p.FetchContent(ctx, ref, creds, opts)
-		if err != nil {
+	case "PullFile":
+		var file bytes.Buffer
+		if _, err := PullFile(ctx, p, ref, "linux", "arm64", creds, opts, &file); err != nil {
 			return err
 		}
-		if string(content) != testRegistryRules {
-			return fmt.Errorf("unexpected rules content: %q", content)
+		if file.String() != testRegistryRules {
+			return fmt.Errorf("unexpected rules content: %q", file.String())
 		}
 	default:
 		return fmt.Errorf("unknown registry operation %q", operation)
 	}
 	return nil
+}
+
+func TestCopyVerified(t *testing.T) {
+	desc := descriptorForContent(FalcoPluginLayerMediaType, []byte("the layer"))
+	for _, tc := range []struct {
+		name, body string
+		dst        io.Writer
+		wantErr    error
+	}{
+		{name: "the content described", body: "the layer", dst: &bytes.Buffer{}},
+		{name: "truncated", body: "the lay", dst: io.Discard, wantErr: io.ErrUnexpectedEOF},
+		{name: "trailing bytes", body: "the layer and more", dst: io.Discard, wantErr: orascontent.ErrTrailingData},
+		{name: "full destination", body: "the layer", dst: testio.FullWriter{}, wantErr: testio.ErrFull},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := &testReadCloser{Reader: strings.NewReader(tc.body)}
+
+			err := copyVerified(tc.dst, reader, &desc)
+
+			require.ErrorIs(t, err, tc.wantErr)
+			assert.Equal(t, 1, reader.closeCalls)
+			if written, ok := tc.dst.(*bytes.Buffer); ok {
+				assert.Equal(t, tc.body, written.String())
+			}
+		})
+	}
+}
+
+// A layer is tens of MB: it goes to the destination as it arrives. The layer here cannot be compressed,
+// so nothing between the registry and the destination can hold it in less than its size.
+// It counts what the whole process allocates, so it must not run in parallel.
+func TestPull_DoesNotHoldLayerInMemory(t *testing.T) {
+	layer := make([]byte, 32<<20)
+	_, err := rand.Read(layer)
+	require.NoError(t, err)
+	handler, digest := testRegistryHandlerFor(t, layer)
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	ref := strings.TrimPrefix(server.URL, "http://") + "/test/rules@" + digest
+	written := &countingWriter{}
+
+	allocated := testio.AllocatedBy(func() {
+		_, err = NewOciPuller(nil).Pull(t.Context(), ref, "linux", "amd64", nil, &RegistryOptions{PlainHTTP: true}, written)
+	})
+
+	require.NoError(t, err)
+	assert.Equal(t, len(layer), written.n)
+	assert.Less(t, allocated, uint64(len(layer)/8))
+}
+
+type countingWriter struct{ n int }
+
+func (w *countingWriter) Write(p []byte) (int, error) {
+	w.n += len(p)
+	return len(p), nil
+}
+
+// The real puller reports a layer it has verified and that cannot be extracted.
+func TestPullFile_RejectsLayerItCannotExtract(t *testing.T) {
+	handler, digest := testRegistryHandlerFor(t, []byte("not an archive"))
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	ref := strings.TrimPrefix(server.URL, "http://") + "/test/rules@" + digest
+
+	_, err := PullFile(t.Context(), NewOciPuller(nil), ref, "linux", "amd64", nil, &RegistryOptions{PlainHTTP: true}, io.Discard)
+
+	var extractErr *ExtractError
+	require.ErrorAs(t, err, &extractErr)
+}
+
+// layerPuller pulls layer in the pieces given, and fails with err once it has written them.
+type layerPuller struct {
+	Puller
+	pieces [][]byte
+	err    error
+}
+
+func (p layerPuller) Pull(_ context.Context, _, _, _ string, _ auth.CredentialFunc, _ *RegistryOptions, dst io.Writer) (*RegistryResult, error) {
+	for _, piece := range p.pieces {
+		if _, err := dst.Write(piece); err != nil {
+			return nil, fmt.Errorf("unable to read layer: %w", err)
+		}
+	}
+	if p.err != nil {
+		return nil, p.err
+	}
+	return &RegistryResult{Type: Rulesfile}, nil
+}
+
+func TestPullFile(t *testing.T) {
+	archive := testio.TarGz(testio.TarEntry{Name: "rules.yaml", Body: testRegistryRules})
+	reset := errors.New("connection reset")
+	// More than anything that reads the archive holds in a buffer of its own.
+	padding := bytes.Repeat([]byte("padding"), 1<<16)
+	for _, tc := range []struct {
+		name        string
+		puller      layerPuller
+		dst         io.Writer
+		wantErr     error
+		wantExtract bool
+	}{
+		{name: "one file", puller: layerPuller{pieces: [][]byte{archive}}},
+		{name: "in pieces", puller: layerPuller{pieces: [][]byte{archive[:10], archive[10:]}}},
+		// The pull writes on after the archive has ended, and is not left waiting for a reader.
+		{name: "layer goes on after the archive", puller: layerPuller{pieces: [][]byte{archive, padding, padding}}},
+		{
+			name:        "truncated archive",
+			puller:      layerPuller{pieces: [][]byte{archive[:len(archive)/2]}},
+			wantErr:     io.ErrUnexpectedEOF,
+			wantExtract: true,
+		},
+		{
+			name:        "not an archive, with more to pull",
+			puller:      layerPuller{pieces: [][]byte{[]byte("not an archive"), archive}},
+			wantErr:     gzip.ErrHeader,
+			wantExtract: true,
+		},
+		{name: "full destination", puller: layerPuller{pieces: [][]byte{archive}}, dst: testio.FullWriter{}, wantErr: testio.ErrFull, wantExtract: true},
+		// Whatever the extraction makes of a layer that stopped short, what failed is the pull.
+		{name: "pull fails half way", puller: layerPuller{pieces: [][]byte{archive[:len(archive)/2]}, err: reset}, wantErr: reset},
+		{name: "pull fails after the layer", puller: layerPuller{pieces: [][]byte{archive}, err: reset}, wantErr: reset},
+		// A layer that cannot be extracted is still read to its end, where the pull tells that it is
+		// not the layer asked for.
+		{name: "another layer", puller: layerPuller{pieces: [][]byte{[]byte("not an archive"), padding}, err: orascontent.ErrTrailingData}, wantErr: orascontent.ErrTrailingData},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var file bytes.Buffer
+			if tc.dst == nil {
+				tc.dst = &file
+			}
+
+			result, err := PullFile(t.Context(), tc.puller, "registry.example/rules:1", "linux", "amd64", nil, nil, tc.dst)
+
+			var extractErr *ExtractError
+			assert.Equal(t, tc.wantExtract, errors.As(err, &extractErr))
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				// A layer that was pulled says what the artifact is, whatever is wrong with its content.
+				assert.Equal(t, tc.wantExtract, result != nil)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, Rulesfile, result.Type)
+			assert.Equal(t, testRegistryRules, file.String())
+		})
+	}
+}
+
+func TestPull_RefusesNilDestination(t *testing.T) {
+	result, err := NewOciPuller(nil).Pull(t.Context(), "registry.invalid/rules:1", "linux", "amd64", nil, nil, nil)
+
+	require.EqualError(t, err, "nil destination writer")
+	require.Nil(t, result)
+}
+
+// A registry that has the manifest of an artifact and not its layer.
+func TestPull_FailsWhenLayerCannotBeFetched(t *testing.T) {
+	handler, digest := testRegistryHandler(t)
+	server := tamperedRegistry(t, handler, func(_ *http.Request, response *httptest.ResponseRecorder) {
+		if response.Header().Get("Content-Type") == FalcoRulesfileLayerMediaType {
+			response.Code = http.StatusNotFound
+			response.Body.Reset()
+			response.Header().Del("Content-Length")
+		}
+	})
+	ref := strings.TrimPrefix(server.URL, "http://") + "/test/rules@" + digest
+	var layer bytes.Buffer
+
+	result, err := NewOciPuller(nil).Pull(t.Context(), ref, "linux", "amd64", nil, &RegistryOptions{PlainHTTP: true}, &layer)
+
+	require.ErrorContains(t, err, "unable to fetch layer for "+ref)
+	assert.Nil(t, result)
+	assert.Zero(t, layer.Len())
+}
+
+// A reference to something that is not a Falco artifact, such as a container image: nothing of it is written.
+func TestPull_RefusesLayerThatIsNoFalcoArtifact(t *testing.T) {
+	blobs := memoryDescriptorFetcher{}
+	layerBody := []byte("image layer")
+	layer := descriptorForContent(v1.MediaTypeImageLayerGzip, layerBody)
+	blobs[layer.Digest.String()] = layerBody
+	manifest := blobs.addJSON(t, v1.MediaTypeImageManifest, v1.Manifest{
+		Versioned: specs.Versioned{SchemaVersion: 2},
+		MediaType: v1.MediaTypeImageManifest,
+		Config:    blobs.addJSON(t, v1.MediaTypeImageConfig, struct{}{}),
+		Layers:    []v1.Descriptor{layer},
+	})
+	server := serveBlobs(t, blobs, "")
+	ref := strings.TrimPrefix(server.URL, "http://") + "/test/image@" + manifest.Digest.String()
+	var written bytes.Buffer
+
+	result, err := NewOciPuller(nil).Pull(t.Context(), ref, "linux", "amd64", nil, &RegistryOptions{PlainHTTP: true}, &written)
+
+	require.EqualError(t, err, `unknown media type: "`+v1.MediaTypeImageLayerGzip+`"`)
+	assert.Nil(t, result)
+	assert.Zero(t, written.Len())
 }

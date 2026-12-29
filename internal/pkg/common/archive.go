@@ -18,34 +18,26 @@ package common
 
 import (
 	"archive/tar"
-	"bytes"
 	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"path/filepath"
 	"strings"
 )
 
-// ExtractedFile is a regular file read from an archive.
-type ExtractedFile struct {
-	Content []byte
-	Perm    fs.FileMode
-}
-
-// ExtractSingleFileFromTarGz reads a gzipped tar archive and returns its only
-// regular file. Directory entries are accepted as packaging metadata;
+// ExtractSingleFileFromTarGz reads a gzipped tar archive and writes its only
+// regular file to dst. Directory entries are accepted as packaging metadata;
 // links, unknown entry types, empty archives, and multi-file archives are rejected.
-func ExtractSingleFileFromTarGz(ctx context.Context, gzipStream io.Reader, stripPathComponents int) (ExtractedFile, error) {
-	var content bytes.Buffer
-	var fileMode fs.FileMode
+// What dst holds after an error must be discarded: the archive is only known to be
+// acceptable once all of it has been read.
+func ExtractSingleFileFromTarGz(ctx context.Context, dst io.Writer, gzipStream io.Reader) error {
 	var found bool
 
 	uncompressed, err := gzip.NewReader(gzipStream)
 	if err != nil {
-		return ExtractedFile{}, err
+		return err
 	}
 	defer uncompressed.Close()
 
@@ -53,88 +45,62 @@ func ExtractSingleFileFromTarGz(ctx context.Context, gzipStream io.Reader, strip
 	for {
 		select {
 		case <-ctx.Done():
-			return ExtractedFile{}, errors.New("interrupted")
+			return errors.New("interrupted")
 		default:
 		}
 
 		header, err := tarReader.Next()
 		if errors.Is(err, io.EOF) {
 			if !found {
-				return ExtractedFile{}, fmt.Errorf("no regular file found in tar archive")
+				return fmt.Errorf("no regular file found in tar archive")
 			}
-			return ExtractedFile{Content: content.Bytes(), Perm: fileMode}, nil
+			return nil
 		}
 		if err != nil {
-			return ExtractedFile{}, err
+			return err
 		}
 
-		_, ok, err := archivePath(header.Name, stripPathComponents)
+		skip, err := checkEntryName(header.Name)
 		if err != nil {
-			return ExtractedFile{}, err
+			return err
 		}
-		if !ok {
+		if skip {
 			continue
 		}
 
-		info := header.FileInfo()
 		switch header.Typeflag {
 		case tar.TypeDir:
 			continue
 		case tar.TypeReg:
 			if found {
-				return ExtractedFile{}, fmt.Errorf("multiple regular files found in tar archive")
+				return fmt.Errorf("multiple regular files found in tar archive")
 			}
-			if written, err := io.CopyN(&content, tarReader, header.Size); err != nil {
-				return ExtractedFile{}, err
-			} else if written != header.Size {
-				return ExtractedFile{}, io.ErrShortWrite
+			if _, err := io.Copy(dst, tarReader); err != nil {
+				return err
 			}
-			fileMode = info.Mode().Perm()
 			found = true
 		case tar.TypeLink:
-			return ExtractedFile{}, fmt.Errorf("hard links are not allowed in OCI artifact tar archive")
+			return fmt.Errorf("hard links are not allowed in OCI artifact tar archive")
 		case tar.TypeSymlink:
-			return ExtractedFile{}, fmt.Errorf("symbolic links are not allowed in OCI artifact tar archive")
+			return fmt.Errorf("symbolic links are not allowed in OCI artifact tar archive")
 		default:
-			return ExtractedFile{}, fmt.Errorf("extractTarGz: uknown type: %b in %s", header.Typeflag, header.Name)
+			return fmt.Errorf("extractTarGz: uknown type: %b in %s", header.Typeflag, header.Name)
 		}
 	}
 }
 
-func archivePath(headerName string, stripPathComponents int) (path string, ok bool, err error) {
+// checkEntryName refuses the name of an archive entry that points outside the archive. skip is true
+// for an entry that names the archive itself, which is nothing to extract.
+func checkEntryName(headerName string) (skip bool, err error) {
 	if strings.Contains(headerName, "..") {
-		return "", false, fmt.Errorf("not allowed relative path in tar archive")
+		return false, fmt.Errorf("not allowed relative path in tar archive")
 	}
-
-	name, ok := strippedPath(headerName, stripPathComponents)
-	if !ok {
-		return "", false, nil
-	}
-	clean := filepath.Clean(name)
+	clean := filepath.Clean(headerName) // "." for an empty name too
 	if clean == "." {
-		return "", false, nil
+		return true, nil
 	}
 	if filepath.IsAbs(clean) {
-		return "", false, fmt.Errorf("absolute path %q is not allowed in tar archive", headerName)
+		return false, fmt.Errorf("absolute path %q is not allowed in tar archive", headerName)
 	}
-	return clean, true, nil
-}
-
-func strippedPath(headerName string, stripPathComponents int) (string, bool) {
-	name := headerName
-	if stripPathComponents > 0 {
-		name = stripComponents(name, stripPathComponents)
-	}
-	return name, name != ""
-}
-
-func stripComponents(headerName string, stripComponents int) string {
-	if stripComponents == 0 {
-		return headerName
-	}
-	names := strings.Split(headerName, string(filepath.Separator))
-	if len(names) < stripComponents {
-		return headerName
-	}
-	return filepath.Clean(strings.Join(names[stripComponents:], string(filepath.Separator)))
+	return false, nil
 }

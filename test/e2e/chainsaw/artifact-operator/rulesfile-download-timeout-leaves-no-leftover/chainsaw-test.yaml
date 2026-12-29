@@ -1,0 +1,331 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: rulesfile-download-timeout-leaves-no-leftover
+spec:
+  description: |
+    An artifact is downloaded to a file in the staging directory of its kind and moved into
+    place once complete. A download that times out must remove that file: after several
+    timed-out attempts and a recovery, the staging directory holds nothing.
+    Only the cache HTTP response is controlled; metadata comes from the real registry.
+  bindings:
+    - name: falco_name
+      value: falco-download-leftover
+    - name: rulesfile_name
+      value: download-leftover
+    - name: oci_file
+      value: 50-01-download-leftover-oci.yaml
+    - name: old_hash
+      # Existing rule-basic.yaml OCI fixture.
+      value: edd70605e934df18ef745bcaec799e624183d0975d09762f73864611b4079f3b
+    - name: new_hash
+      # Existing rule-with-engine-req.yaml OCI fixture.
+      value: 4f971a1345a37a8bd84b40ec007fa9a278f2c85b94391b5cc6e95a47ea4825c5
+
+  steps:
+    - name: "Step 01: Create-falco"
+      description: Point the sidecar at a controllable cache endpoint in netshoot.
+      use:
+        template: ../../common/_step_templates/apply-assert-falco.yaml
+        with:
+          bindings:
+            - name: falco_name
+              value: ($falco_name)
+            - name: namespace
+              value: ($namespace)
+            - name: falco_type
+              value: Deployment
+            - name: artifact_operator_env
+              value:
+                - name: ARTIFACT_SERVER_URL
+                  value: http://127.0.0.1:18082
+                - name: ARTIFACT_DOWNLOAD_TIMEOUT
+                  value: 2s
+
+    - name: "Step 02: Start-controlled-cache"
+      description: Serve existing OCI fixture bytes through the endpoint of the download-timeout test.
+      try:
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: FALCO_NAME
+                value: ($falco_name)
+              - name: CONTAINER
+                value: netshoot
+              - name: REMOTE_PATH
+                value: /tmp/artifact-download-server.sh
+              - name: LOCAL_FILE
+                value: ../rulesfile-download-timeout/artifact-server.sh
+            content: bash ../../common/scripts/write_file_on_node.sh
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: FALCO_NAME
+                value: ($falco_name)
+              - name: CONTAINER
+                value: netshoot
+              - name: REMOTE_PATH
+                value: /tmp/artifact-download-old.yaml
+              - name: LOCAL_FILE
+                value: ../../../../../hack/oci-test-artifacts/fixtures/rule-basic.yaml
+            content: bash ../../common/scripts/write_file_on_node.sh
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: FALCO_NAME
+                value: ($falco_name)
+              - name: CONTAINER
+                value: netshoot
+              - name: REMOTE_PATH
+                value: /tmp/artifact-download-new.yaml
+              - name: LOCAL_FILE
+                value: ../../../../../hack/oci-test-artifacts/fixtures/rule-with-engine-req.yaml
+            content: bash ../../common/scripts/write_file_on_node.sh
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: FALCO_NAME
+                value: ($falco_name)
+              - name: ACTION
+                value: start
+            content: bash ../rulesfile-download-timeout/artifact-server.sh
+
+    - name: "Step 03: Install-initial-rules"
+      description: Resolve real OCI metadata and install the complete initial response.
+      use:
+        template: ../../common/_step_templates/apply-rulesfile.yaml
+        with:
+          bindings:
+            - name: namespace
+              value: ($namespace)
+            - name: rulesfile_name
+              value: ($rulesfile_name)
+            - name: rulesfile_spec
+              value:
+                ociArtifact:
+                  image:
+                    repository: falco-test/rulesfile-engine-req-met
+                    tag: latest
+                  registry:
+                    name: registry.oci-registry.svc.cluster.local:5000
+                    plainHTTP: true
+
+    - name: "Step 04: Verify-initial-install"
+      description: The first download is installed, loaded by Falco, and leaves nothing in the staging directory.
+      try:
+        - assert:
+            resource:
+              apiVersion: artifact.falcosecurity.dev/v1alpha1
+              kind: Rulesfile
+              metadata:
+                name: ($rulesfile_name)
+                namespace: ($namespace)
+                generation: 1
+              status:
+                (conditions[?type == 'Programmed']):
+                  - status: 'True'
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: FALCO_NAME
+                value: ($falco_name)
+              - name: FILE_PATH
+                value: (join('', ['/etc/falco/rules.d/', $oci_file]))
+            content: bash ../../common/scripts/check_file_checksum_on_node.sh
+            check:
+              (json_parse($stdout).checksum == $old_hash): true
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: FALCO_NAME
+                value: ($falco_name)
+              - name: RULE_FILE_NAME
+                value: ($oci_file)
+              - name: RULE_SHA256
+                value: ($old_hash)
+            content: bash ../../common/scripts/check_falco_reload_on_node.sh
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: FALCO_NAME
+                value: ($falco_name)
+              - name: DIR
+                value: /etc/falco/rules.d/.tmp
+              - name: FILE_PATTERN
+                value: .tmp
+            content: bash ../../common/scripts/check_file_absent_on_node.sh
+
+    - name: "Step 05: Stall-update-until-it-times-out"
+      description: Each attempt writes the first bytes of the response to a staged file, then times out.
+      try:
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: FALCO_NAME
+                value: ($falco_name)
+              - name: ACTION
+                value: arm
+            content: bash ../rulesfile-download-timeout/artifact-server.sh
+        - patch:
+            resource:
+              apiVersion: artifact.falcosecurity.dev/v1alpha1
+              kind: Rulesfile
+              metadata:
+                name: ($rulesfile_name)
+                namespace: ($namespace)
+              spec:
+                ociArtifact:
+                  image:
+                    repository: falco-test/rulesfile-config-content-reqs
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: FALCO_NAME
+                value: ($falco_name)
+              - name: ACTION
+                value: started
+            content: bash ../rulesfile-download-timeout/artifact-server.sh
+        - assert:
+            resource:
+              apiVersion: artifact.falcosecurity.dev/v1alpha1
+              kind: Rulesfile
+              metadata:
+                name: ($rulesfile_name)
+                namespace: ($namespace)
+                generation: 2
+              status:
+                (conditions[?type == 'Programmed']):
+                  - status: 'False'
+                (conditions[?type == 'OCIArtifactProgrammed']):
+                  - status: 'False'
+                    (contains(message, 'context deadline exceeded')): true
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: FALCO_NAME
+                value: ($falco_name)
+              - name: ACTION
+                value: cancelled
+            content: bash ../rulesfile-download-timeout/artifact-server.sh
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: FALCO_NAME
+                value: ($falco_name)
+              - name: FILE_PATH
+                value: (join('', ['/etc/falco/rules.d/', $oci_file]))
+            content: bash ../../common/scripts/check_file_checksum_on_node.sh
+            check:
+              (json_parse($stdout).checksum == $old_hash): true
+
+    - name: "Step 06: Recover-and-verify-nothing-is-left"
+      description: |
+        Once the update is installed no download is in flight, so anything still in the staging
+        directory is what a timed-out attempt left behind.
+      try:
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: FALCO_NAME
+                value: ($falco_name)
+              - name: ACTION
+                value: recover
+            content: bash ../rulesfile-download-timeout/artifact-server.sh
+        - assert:
+            resource:
+              apiVersion: artifact.falcosecurity.dev/v1alpha1
+              kind: Rulesfile
+              metadata:
+                name: ($rulesfile_name)
+                namespace: ($namespace)
+                generation: 2
+              status:
+                (conditions[?type == 'Programmed']):
+                  - status: 'True'
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: FALCO_NAME
+                value: ($falco_name)
+              - name: FILE_PATH
+                value: (join('', ['/etc/falco/rules.d/', $oci_file]))
+            content: bash ../../common/scripts/check_file_checksum_on_node.sh
+            check:
+              (json_parse($stdout).checksum == $new_hash): true
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: FALCO_NAME
+                value: ($falco_name)
+              - name: RULE_FILE_NAME
+                value: ($oci_file)
+              - name: RULE_SHA256
+                value: ($new_hash)
+            content: bash ../../common/scripts/check_falco_reload_on_node.sh
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: FALCO_NAME
+                value: ($falco_name)
+              - name: DIR
+                value: /etc/falco/rules.d/.tmp
+              - name: FILE_PATTERN
+                value: .tmp
+            content: bash ../../common/scripts/check_file_absent_on_node.sh
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: FALCO_NAME
+                value: ($falco_name)
+            content: bash ../../common/scripts/check_no_pod_restarts.sh
+
+    - name: "Step 07: Delete-rulesfile"
+      description: Ordinary deletion still removes the installed file.
+      try:
+        - delete:
+            ref:
+              apiVersion: artifact.falcosecurity.dev/v1alpha1
+              kind: Rulesfile
+              name: ($rulesfile_name)
+              namespace: ($namespace)
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: FALCO_NAME
+                value: ($falco_name)
+              - name: DIR
+                value: /etc/falco/rules.d
+              - name: EXPECTED_FILE
+                value: ($oci_file)
+              - name: SHOULD_EXIST
+                value: 'false'
+            content: bash ../../common/scripts/assert_file_on_node.sh
+
+  catch:
+    - description: Capture debug snapshot on failure
+      script:
+        env:
+          - name: TEST_NAME
+            value: rulesfile-download-timeout-leaves-no-leftover
+          - name: NAMESPACE
+            value: ($namespace)
+          - name: OPERATOR_NAMESPACE
+            value: falco-operator
+        content: bash ../../common/scripts/debug_snapshot.sh

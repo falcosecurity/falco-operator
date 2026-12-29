@@ -153,7 +153,7 @@ func TestIntegration_Rulesfile_TheWatchesDriveTheReconciler(t *testing.T) {
 	// The node controller asks for the removal of what the node holds for an artifact nothing lists.
 	orphan := artifact.Ref{Kind: artifact.KindRulesfile, Name: "orphan"}
 	_, _, err := n.StoreRulesfile(ctx, orphan.Name, 50, artifact.MediumInline,
-		artifact.FetchResult{Content: []byte(wiredRules), ContentHash: "hash", Perm: 0o644}, nil, false)
+		artifact.FetchResult{Content: []byte(wiredRules), ContentHash: "hash"}, nil, false)
 	require.NoError(t, err)
 	require.NoError(t, n.RequestRemoval(ctx, orphan))
 	require.Eventually(t, func() bool { return installedFiles(orphan.Name) == 0 }, 15*time.Second, 50*time.Millisecond,

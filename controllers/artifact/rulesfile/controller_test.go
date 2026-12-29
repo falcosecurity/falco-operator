@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -46,6 +47,7 @@ import (
 	instancerulesfile "github.com/falcosecurity/falco-operator/controllers/instance/artifact/rulesfile"
 	"github.com/falcosecurity/falco-operator/internal/pkg/artifact"
 	"github.com/falcosecurity/falco-operator/internal/pkg/artifactcache"
+	cachefake "github.com/falcosecurity/falco-operator/internal/pkg/artifactcache/fake"
 	"github.com/falcosecurity/falco-operator/internal/pkg/artifactserver"
 	"github.com/falcosecurity/falco-operator/internal/pkg/common"
 	compatfake "github.com/falcosecurity/falco-operator/internal/pkg/compat/fake"
@@ -1049,7 +1051,7 @@ func TestEnsureRulesfile(t *testing.T) {
 					mockFS.WriteErrFor = make(map[string]error)
 					for _, medium := range []artifact.Medium{artifact.MediumOCI, artifact.MediumInline, artifact.MediumConfigMap} {
 						path := testutil.MustArtifactPath(t, artifact.DefaultArtifactDirs(), tt.rf.Name, tt.rf.Spec.Priority, medium, artifact.KindRulesfile)
-						mockFS.WriteErrFor[artifact.StagingPath(path)] = tt.writeErr
+						mockFS.WriteErrFor[artifact.StagingPattern(filepath.Dir(path))] = tt.writeErr
 					}
 				}
 				r.fetcher = &testutil.FakeFetcher{
@@ -1200,7 +1202,7 @@ func TestEnsureRulesfile_OCI_SyncsStatusFromCacheEvenWhenStatusStartsEmpty(t *te
 	}
 	setCurrentRulesfileMetadata(t, rf, nil)
 	_, _, err := r.node.StoreRulesfile(t.Context(), rf.Name, rf.Spec.Priority, artifact.MediumOCI,
-		artifact.FetchResult{Content: content, ContentHash: hash, Perm: testutil.MustPermFor(t, artifact.KindRulesfile)}, rf.Status.ArtifactMeta, false)
+		artifact.FetchResult{Content: content, ContentHash: hash}, rf.Status.ArtifactMeta, false)
 	require.NoError(t, err)
 	r.node.UpdateInstalledSpecHash(key, artifact.MediumOCI, rf.Status.ArtifactMeta.SpecHash)
 	nodeObj := &artifactv1alpha1.NodeArtifactStatus{} // InstalledArtifacts starts nil, unlike the cache.
@@ -1684,15 +1686,15 @@ func TestEnsureRulesfile_WaitsForExpectedOCIDigest(t *testing.T) {
 			newDigest := digest.FromString("new OCI manifest").String()
 			oldPath := artifactcache.BlobPath(cache.Dir(), string(artifact.KindRulesfile), "artifact:old", oldDigest, goos, goarch)
 			newPath := artifactcache.BlobPath(cache.Dir(), string(artifact.KindRulesfile), "artifact:new", newDigest, goos, goarch)
-			require.NoError(t, cache.Store(oldPath, []byte("old artifact bytes"), 0o755))
-			require.NoError(t, cache.Set(string(artifact.KindRulesfile), "default", "artifact", platform, oldPath))
+			require.NoError(t, cachefake.WriteBlob(oldPath, []byte("old artifact bytes"), 0o755))
+			require.NoError(t, cachefake.Reference(cache, string(artifact.KindRulesfile), "default", "artifact", platform, oldPath))
 
 			srv := httptest.NewServer(artifactserver.New(cache).Handler())
 			defer srv.Close()
 			fs := fsfake.NewMockFileSystem()
 			cl := fake.NewClientBuilder().WithScheme(testutil.Scheme(t, artifactv1alpha1.AddToScheme)).
 				WithObjects(testutil.NewTestArtifactNode()).WithStatusSubresource(&artifactv1alpha1.ArtifactNode{}).Build()
-			fetcher := &artifact.Fetcher{ServerURL: srv.URL, HTTPClient: srv.Client()}
+			fetcher := &artifact.Fetcher{ServerURL: srv.URL, HTTPClient: srv.Client(), FS: fs, Dirs: artifact.DefaultArtifactDirs()}
 			recorder := events.NewFakeRecorder(20)
 			// Only the node is exercised here.
 			testNode := nodetest.NewTestNodeOn(t, cl, fs, recorder, nodetest.WithFetcher(fetcher))
@@ -1736,8 +1738,8 @@ func TestEnsureRulesfile_WaitsForExpectedOCIDigest(t *testing.T) {
 			require.Equal(t, metav1.ConditionFalse, condition.Status)
 
 			// Once the expected digest is available, the retry installs it and records its spec.
-			require.NoError(t, cache.Store(newPath, []byte("new artifact bytes"), 0o755))
-			require.NoError(t, cache.Set(string(artifact.KindRulesfile), "default", "artifact", platform, newPath))
+			require.NoError(t, cachefake.WriteBlob(newPath, []byte("new artifact bytes"), 0o755))
+			require.NoError(t, cachefake.Reference(cache, string(artifact.KindRulesfile), "default", "artifact", platform, newPath))
 			require.NoError(t, testNode.ApplyArtifact(ctx, parent, artifactNode))
 			testNode.PublishStatus(artifact.KindRulesfile, parent, artifactNode)
 			require.Len(t, artifactNode.InstalledArtifacts, 1)
@@ -2040,7 +2042,7 @@ func TestCleanup_ReportsWhatCannotBeRemoved(t *testing.T) {
 	n := nodetest.NewTestNodeOn(t, cl, mockFS, events.NewFakeRecorder(20), nodetest.WithFetcher(testutil.NewFakeFetcher(cl)))
 	r := &RulesfileReconciler{node: n}
 	_, _, err := n.StoreRulesfile(t.Context(), "rf", 50, artifact.MediumInline,
-		artifact.FetchResult{Content: []byte("- rule: r\n"), ContentHash: "hash", Perm: 0o644}, nil, false)
+		artifact.FetchResult{Content: []byte("- rule: r\n"), ContentHash: "hash"}, nil, false)
 	require.NoError(t, err)
 	mockFS.RemoveErr = errBoom
 

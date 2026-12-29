@@ -18,6 +18,7 @@ package node
 
 import (
 	"errors"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -54,7 +55,7 @@ func TestNode_ApplyConfig_PartialPriorityMoveTracksInstalledFileAndRetries(t *te
 			require.NotNil(t, original)
 			newPath := testutil.MustArtifactPath(t, dirs, key.Name, tc.newPriority, artifact.MediumInline, artifact.KindConfig)
 			replaceErr := errors.New("cannot replace moved config")
-			fs.RenameErrFor = map[string]error{artifact.StagingPath(newPath): replaceErr}
+			fs.RenameErrFor = map[string]error{artifact.StagingPattern(filepath.Dir(newPath)): replaceErr}
 
 			err := apply(t, m, inlineConfig("ns", key.Name, tc.newPriority, updatedData))
 
@@ -68,12 +69,12 @@ func TestNode_ApplyConfig_PartialPriorityMoveTracksInstalledFileAndRetries(t *te
 			assert.Equal(t, testutil.SHA256Hex(oldContent), relocated.ContentHash)
 			assert.Equal(t, oldContent, fs.Files[newPath])
 			assert.NotContains(t, fs.Files, original.Path)
-			assert.NotContains(t, fs.Files, artifact.StagingPath(newPath))
+			assertNothingStaged(t, fs, newPath)
 			intact, err := m.Verify(ctx, relocated)
 			require.NoError(t, err)
 			assert.True(t, intact)
 
-			delete(fs.RenameErrFor, artifact.StagingPath(newPath))
+			delete(fs.RenameErrFor, artifact.StagingPattern(filepath.Dir(newPath)))
 			require.NoError(t, apply(t, m, inlineConfig("ns", key.Name, tc.newPriority, updatedData)))
 
 			installed := m.FindInstalled(key, artifact.MediumInline)
@@ -83,7 +84,7 @@ func TestNode_ApplyConfig_PartialPriorityMoveTracksInstalledFileAndRetries(t *te
 			assert.Equal(t, testutil.SHA256Hex(updatedContent), installed.ContentHash)
 			assert.Equal(t, updatedContent, fs.Files[newPath])
 			assert.NotContains(t, fs.Files, original.Path)
-			assert.NotContains(t, fs.Files, artifact.StagingPath(newPath))
+			assertNothingStaged(t, fs, newPath)
 			intact, err = m.Verify(ctx, installed)
 			require.NoError(t, err)
 			assert.True(t, intact)

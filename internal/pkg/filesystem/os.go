@@ -17,10 +17,14 @@
 package filesystem
 
 import (
+	"errors"
 	"io"
 	"io/fs"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 )
 
 // OS implements FileSystem using the real os package.
@@ -46,9 +50,56 @@ func (OS) MkdirAll(path string, perm fs.FileMode) error {
 	return os.MkdirAll(path, perm)
 }
 
-// WriteFile writes data to the file at the given path.
-func (OS) WriteFile(name string, data []byte, perm fs.FileMode) error {
-	return os.WriteFile(name, data, perm)
+// CreateTemp creates a new file in dir, named after pattern, for writing. Like os.WriteFile, and unlike
+// os.CreateTemp, it gives the file perm less the umask.
+//
+// The errors of the file name the pattern and not the file. The name differs at every call, and an
+// error that is reported in a status must read the same every time its cause is the same.
+func (OS) CreateTemp(dir, pattern string, perm fs.FileMode) (io.WriteCloser, string, error) {
+	prefix, suffix, _ := strings.Cut(pattern, "*")
+	for {
+		name := filepath.Join(dir, prefix+strconv.FormatUint(rand.Uint64(), 36)+suffix)
+		file, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm) //nolint:gosec // dir is one of the operator's own directories
+		if errors.Is(err, fs.ErrExist) {
+			continue
+		}
+		temp := tempFile{file: file, pattern: filepath.Join(dir, pattern)}
+		if err != nil {
+			return nil, "", temp.named(err)
+		}
+		return temp, name, nil
+	}
+}
+
+// tempFile is a file of CreateTemp.
+type tempFile struct {
+	file    *os.File
+	pattern string
+}
+
+func (t tempFile) Write(p []byte) (int, error) {
+	n, err := t.file.Write(p)
+	return n, t.named(err)
+}
+
+func (t tempFile) Close() error { return t.named(t.file.Close()) }
+
+// named returns err with the pattern in place of the name of the file.
+func (t tempFile) named(err error) error {
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) {
+		return &fs.PathError{Op: pathErr.Op, Path: t.pattern, Err: pathErr.Err}
+	}
+	return err
+}
+
+// WithoutPaths returns the cause of an error of Rename, without the two paths the error names.
+func WithoutPaths(err error) error {
+	var linkErr *os.LinkError
+	if errors.As(err, &linkErr) {
+		return linkErr.Err
+	}
+	return err
 }
 
 // Remove removes the file at the given path.

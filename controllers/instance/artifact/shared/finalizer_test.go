@@ -34,6 +34,7 @@ import (
 	"github.com/falcosecurity/falco-operator/controllers/instance/artifact/shared"
 	"github.com/falcosecurity/falco-operator/internal/pkg/artifact"
 	"github.com/falcosecurity/falco-operator/internal/pkg/artifactcache"
+	cachefake "github.com/falcosecurity/falco-operator/internal/pkg/artifactcache/fake"
 	"github.com/falcosecurity/falco-operator/internal/pkg/controllerhelper"
 	"github.com/falcosecurity/falco-operator/internal/testutil"
 )
@@ -68,8 +69,8 @@ func TestReconcileInUseFinalizer(t *testing.T) {
 			cache := artifactcache.NewCache(dir)
 			require.NoError(t, cache.Load())
 			blobPath := filepath.Join(dir, "blobs", "owned")
-			require.NoError(t, cache.Store(blobPath, []byte("blob"), 0o644))
-			require.NoError(t, cache.Set(string(artifact.KindRulesfile), meta.Namespace, meta.Name, "", blobPath))
+			require.NoError(t, cachefake.WriteBlob(blobPath, []byte("blob"), 0o644))
+			require.NoError(t, cachefake.Reference(cache, string(artifact.KindRulesfile), meta.Namespace, meta.Name, "", blobPath))
 			if tt.failCleanup {
 				require.NoError(t, os.Mkdir(filepath.Join(dir, "index.json.tmp"), 0o755))
 			}

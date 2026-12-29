@@ -71,7 +71,8 @@ func (s *RulesfileSources) OCISpecHash() (string, error) {
 }
 
 // Hash identifies every input to ArtifactMeta. Keep this encoding compatible with the hash
-// already persisted by the instance operator; transport fields such as Perm are not inputs.
+// already persisted by the instance operator; the content hash of a source, which follows from its
+// content, is not an input.
 func (s *RulesfileSources) Hash() (string, error) {
 	specHash, err := s.OCISpecHash()
 	if err != nil {
