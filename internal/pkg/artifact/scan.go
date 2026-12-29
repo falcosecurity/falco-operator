@@ -21,6 +21,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"path/filepath"
 
 	artifactv1alpha1 "github.com/falcosecurity/falco-operator/api/artifact/v1alpha1"
@@ -32,18 +33,21 @@ import (
 // that lets a caller (e.g. a restart-time warm sync) discover names it has no other record of,
 // such as an artifact whose parent CR was removed while this was the only place its existence
 // was recorded. Files that don't match the naming convention are skipped rather than erroring,
-// since a foreign or partially-written (e.g. leftover ".tmp") file is not this artifact type's
-// concern. Returned entries have ContentHash from disk; SpecHash is always empty, since it isn't
-// recoverable from file content alone.
+// since a foreign file is not this artifact type's concern. Returned entries have ContentHash from
+// disk; SpecHash is always empty, since it isn't recoverable from file content alone.
+//
+// It also removes the staged files of the kind: nothing is fetched or stored while a restart-time
+// scan runs, so they are what a previous process left of downloads it did not finish.
 //
 // An unregistered kind is an error. Returning no files for it would make it indistinguishable from
 // a kind with nothing installed: warm sync would conclude the node was clean and never recover the
 // files that are actually on disk.
-func (s *LocalStore) ScanAll(_ context.Context, kind Kind) (map[string][]artifactv1alpha1.InstalledArtifact, error) {
+func (s *LocalStore) ScanAll(ctx context.Context, kind Kind) (map[string][]artifactv1alpha1.InstalledArtifact, error) {
 	info, err := InfoForKind(kind)
 	if err != nil {
 		return nil, err
 	}
+	s.discardStaged(ctx, &info)
 	return s.scanDir(&info)
 }
 
@@ -74,11 +78,16 @@ func (s *LocalStore) scanDir(info *KindInfo) (map[string][]artifactv1alpha1.Inst
 	return result, nil
 }
 
+// hashFile returns the SHA-256 hex digest of the file at path, without holding the file in memory.
 func (s *LocalStore) hashFile(path string) (string, error) {
-	data, err := s.FS.ReadFile(path)
+	file, err := s.FS.Open(path)
 	if err != nil {
-		return "", fmt.Errorf("read %s: %w", path, err)
+		return "", err
 	}
-	h := sha256.Sum256(data)
-	return hex.EncodeToString(h[:]), nil
+	defer file.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, file); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }

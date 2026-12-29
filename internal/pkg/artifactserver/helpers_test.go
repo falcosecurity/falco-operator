@@ -33,14 +33,15 @@ import (
 
 	"github.com/falcosecurity/falco-operator/internal/pkg/artifact"
 	"github.com/falcosecurity/falco-operator/internal/pkg/artifactcache"
+	cachefake "github.com/falcosecurity/falco-operator/internal/pkg/artifactcache/fake"
 )
 
 func seedRulesfile(t *testing.T, cache *artifactcache.Cache, name string, content []byte) {
 	t.Helper()
 	const ns = "default"
 	blobPath := artifactcache.BlobPath(cache.Dir(), string(artifact.KindRulesfile), ns+"/"+name, "sha256:deadbeef", "", "")
-	require.NoError(t, cache.Store(blobPath, content, 0o644))
-	require.NoError(t, cache.Set(string(artifact.KindRulesfile), ns, name, "", blobPath))
+	require.NoError(t, cachefake.WriteBlob(blobPath, content, 0o644))
+	require.NoError(t, cachefake.Reference(cache, string(artifact.KindRulesfile), ns, name, "", blobPath))
 }
 
 // reserveAddr opens a listener on an ephemeral loopback port, closes it immediately, and

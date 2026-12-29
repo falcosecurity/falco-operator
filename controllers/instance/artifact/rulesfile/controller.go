@@ -165,7 +165,7 @@ func (r *RulesfileAggregatorReconciler) fetchAndCacheArtifactMeta(ctx context.Co
 		// unadvanced, rather than persisting an incomplete ArtifactMeta that could let a per-node
 		// operator install the rulesfile without its real plugin dependencies enforced.
 		logger.Info("Fetching rulesfile ArtifactMeta from OCI content layer", "ref", ref)
-		content, contentErr := am.FetchContent(ctx, sources.OCIArtifact, meta.Digest)
+		content, contentErr := am.FetchContent(ctx, sources.OCIArtifact, meta.Digest, r.cache)
 		if contentErr != nil {
 			logger.Error(contentErr, "Unable to fetch rulesfile OCI content; ArtifactMeta will remain stale", "ref", ref)
 			artifact.RecordWarning(r.recorder, rulesfile, artifact.ReasonOCIArtifactProgramFailed,
@@ -235,7 +235,8 @@ func (r *RulesfileAggregatorReconciler) SetupWithManager(mgr ctrl.Manager) error
 		Complete(r)
 }
 
-// fetchAndCacheBlob pulls the rulesfile OCI blob (tar.gz of YAML files) and stores it in the artifact cache.
+// fetchAndCacheBlob makes sure the rulesfile of the OCI artifact is in the artifact cache, pulling
+// it when the metadata step has not already put it there.
 // Rulesfiles are platform-agnostic so a single blob is shared across all nodes.
 // This runs in the instance operator so that per-node sidecars can fetch from HTTP
 // without touching the registry.

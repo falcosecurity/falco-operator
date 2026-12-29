@@ -31,11 +31,12 @@ import (
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
-// sweepGraceWindow protects a blob that was just written but not yet indexed (the moment
-// between Store and Set) from being mistaken for an orphan by a sweep that started
-// walking in between. Distinct from Cache.evictionGracePeriod: this one is keyed off the
-// blob file's own mtime (write time), that one off a deref timestamp. See
-// findOrphanCandidates's doc comment for why conflating the two would defeat the latter.
+// sweepGraceWindow protects a file that was just written but is not indexed (a blob that is not
+// referenced yet) from being mistaken for an orphan by a sweep that started walking in between. The
+// file a blob is being fetched into is protected by Cache.fetching, however old. Distinct from
+// Cache.evictionGracePeriod: this one is keyed off the blob file's own mtime (write time), that
+// one off a deref timestamp. See findOrphanCandidates's doc comment for why conflating the two would
+// defeat the latter.
 const sweepGraceWindow = 10 * time.Minute
 
 // DefaultSweepInterval is the polling cadence used by Sweeper when none is specified.
@@ -46,8 +47,8 @@ const DefaultSweepInterval = time.Hour
 // mechanism that actually removes a dereferenced blob from disk, since derefLocked itself
 // only records the timestamp; and (2) scans blobs/ for files unreferenced by any current
 // index entry (and not pending in derefTimes either) and removes them as orphans, a
-// backstop for a best-effort delete failure, or a process crash between Store writing a blob
-// and Set indexing it. Returns the total number of blobs removed across both.
+// backstop for a best-effort delete failure, or a process crash while a blob was being
+// written or before it was indexed. Returns the total number of blobs removed across both.
 func (c *Cache) Sweep(ctx context.Context) (removed int, err error) {
 	logger := ctrllog.FromContext(ctx)
 
@@ -79,6 +80,9 @@ func (c *Cache) findOrphanCandidates(refs map[string]int, derefTimes map[string]
 	var candidates []string
 	walkErr := filepath.WalkDir(blobsDir, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
+			if errors.Is(walkErr, fs.ErrNotExist) {
+				return nil // a directory that is not there, or no longer there, has nothing to sweep
+			}
 			return walkErr
 		}
 		if d.IsDir() || strings.HasSuffix(path, PermSuffix) {
@@ -101,20 +105,17 @@ func (c *Cache) findOrphanCandidates(refs map[string]int, derefTimes map[string]
 		return nil
 	})
 	if walkErr != nil {
-		if errors.Is(walkErr, os.ErrNotExist) {
-			return nil, nil
-		}
 		return nil, fmt.Errorf("walk blobs dir: %w", walkErr)
 	}
 	return candidates, nil
 }
 
 // removeOrphansLocked re-checks each candidate against the live refs map, closing the gap
-// against a Set that started referencing it since findOrphanCandidates took its snapshot,
+// against an Ensure that started referencing it since findOrphanCandidates took its snapshot,
 // and removes it, its .perm companion, and its now-empty ref directory, if still
 // unreferenced. It also skips anything currently in c.derefTimes and any candidate rewritten
-// within sweepGraceWindow after discovery. Cache.Store shares this mutex, making that final
-// freshness check atomic with production blob replacement. Caller must hold c.mu.
+// within sweepGraceWindow after discovery. A fetched blob is published under this mutex, making
+// that final freshness check atomic with blob replacement. Caller must hold c.mu.
 func (c *Cache) removeOrphansLocked(logger logr.Logger, candidates []string) int {
 	removed := 0
 	for _, path := range candidates {
@@ -124,6 +125,9 @@ func (c *Cache) removeOrphansLocked(logger logr.Logger, candidates []string) int
 		if _, pending := c.derefTimes[path]; pending {
 			continue // now within its own eviction grace period; removeExpiredDerefsLocked owns it
 		}
+		if _, fetching := c.fetching[path]; fetching {
+			continue // a blob is being fetched into it, however long that takes
+		}
 		info, statErr := os.Stat(path)
 		if statErr != nil {
 			if !os.IsNotExist(statErr) {
@@ -132,7 +136,7 @@ func (c *Cache) removeOrphansLocked(logger logr.Logger, candidates []string) int
 			continue
 		}
 		if time.Since(info.ModTime()) < sweepGraceWindow {
-			continue // rewritten after candidate discovery; protect the new Store-to-Set window
+			continue // rewritten after candidate discovery; protect a blob about to be indexed
 		}
 		if removeErr := os.Remove(path); removeErr != nil && !os.IsNotExist(removeErr) {
 			logger.V(1).Info("sweep: failed to remove orphaned blob", "path", path, "err", removeErr)

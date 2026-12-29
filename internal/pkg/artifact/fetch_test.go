@@ -24,6 +24,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"runtime"
 	"sync/atomic"
 	"testing"
@@ -36,6 +38,32 @@ import (
 
 const testFetchDigest = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
 
+// downloading has f download to directories of the test.
+func downloading(t *testing.T, f *Fetcher) *Fetcher {
+	t.Helper()
+	store := newDiskStore(t)
+	f.FS, f.Dirs = store.FS, store.Dirs
+	return f
+}
+
+// downloaded returns the content of what a fetcher downloaded.
+func downloaded(t *testing.T, result FetchResult) string {
+	t.Helper()
+	content, err := os.ReadFile(result.StagedPath)
+	require.NoError(t, err)
+	return string(content)
+}
+
+// downloads returns the files f has downloaded and not discarded, of every kind.
+func downloads(t *testing.T, f *Fetcher) []string {
+	t.Helper()
+	var files []string
+	for _, info := range Kinds() {
+		files = append(files, stagedFiles(t, filepath.Join(info.Dir(f.Dirs), "any"))...)
+	}
+	return files
+}
+
 func TestFetcher_FetchOCI(t *testing.T) {
 	tests := []struct {
 		name            string
@@ -44,7 +72,6 @@ func TestFetcher_FetchOCI(t *testing.T) {
 		handler         http.HandlerFunc
 		wantErrContains string
 		wantContent     string
-		wantPerm        int
 		wantNodeHeader  string // "" means: assert the header is absent entirely
 	}{
 		{
@@ -57,7 +84,6 @@ func TestFetcher_FetchOCI(t *testing.T) {
 				_, _ = w.Write([]byte("binary-content"))
 			},
 			wantContent:    "binary-content",
-			wantPerm:       0o755,
 			wantNodeHeader: "node-1",
 		},
 		{
@@ -70,7 +96,6 @@ func TestFetcher_FetchOCI(t *testing.T) {
 				_, _ = w.Write([]byte("rule content"))
 			},
 			wantContent:    "rule content",
-			wantPerm:       0o644,
 			wantNodeHeader: "node-2",
 		},
 		{
@@ -81,26 +106,7 @@ func TestFetcher_FetchOCI(t *testing.T) {
 				_, _ = w.Write([]byte("x"))
 			},
 			wantContent:    "x",
-			wantPerm:       0o644,
 			wantNodeHeader: "",
-		},
-		{
-			name: "rulesfile perm is 0o644 regardless of server response headers",
-			kind: KindRulesfile,
-			handler: func(w http.ResponseWriter, r *http.Request) {
-				_, _ = w.Write([]byte("x"))
-			},
-			wantContent: "x",
-			wantPerm:    0o644,
-		},
-		{
-			name: "plugin perm is 0o755 regardless of server response headers",
-			kind: KindPlugin,
-			handler: func(w http.ResponseWriter, r *http.Request) {
-				_, _ = w.Write([]byte("x"))
-			},
-			wantContent: "x",
-			wantPerm:    0o755,
 		},
 		{
 			// RetryableError.Error() forwards the wrapped error's message regardless of retryability.
@@ -125,7 +131,7 @@ func TestFetcher_FetchOCI(t *testing.T) {
 			srv.Start()
 			defer srv.Close()
 
-			f := &Fetcher{ServerURL: srv.URL, HTTPClient: srv.Client(), NodeName: tt.nodeName}
+			f := downloading(t, &Fetcher{ServerURL: srv.URL, HTTPClient: srv.Client(), NodeName: tt.nodeName})
 			result, err := f.FetchOCI(context.Background(), "ns", "name", tt.kind, testFetchDigest)
 
 			if tt.wantErrContains != "" {
@@ -134,8 +140,7 @@ func TestFetcher_FetchOCI(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			assert.Equal(t, tt.wantContent, string(result.Content))
-			assert.Equal(t, tt.wantPerm, int(result.Perm))
+			assert.Equal(t, tt.wantContent, downloaded(t, result))
 			h := sha256.Sum256([]byte(tt.wantContent))
 			assert.Equal(t, hex.EncodeToString(h[:]), result.ContentHash)
 
@@ -149,7 +154,7 @@ func TestFetcher_FetchOCI(t *testing.T) {
 }
 
 func TestFetcher_FetchOCI_UnsupportedType(t *testing.T) {
-	f := &Fetcher{ServerURL: "http://example.invalid", HTTPClient: http.DefaultClient}
+	f := downloading(t, &Fetcher{ServerURL: "http://example.invalid", HTTPClient: http.DefaultClient})
 	_, err := f.FetchOCI(context.Background(), "ns", "name", KindConfig, testFetchDigest)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "does not serve Config artifacts")
@@ -158,7 +163,7 @@ func TestFetcher_FetchOCI_UnsupportedType(t *testing.T) {
 func TestFetcher_FetchOCI_RequestError(t *testing.T) {
 	// A ServerURL containing a raw control character makes http.NewRequestWithContext fail to build the request.
 	// The resulting error is permanent, not retryable.
-	f := &Fetcher{ServerURL: "http://\x7f", HTTPClient: http.DefaultClient}
+	f := downloading(t, &Fetcher{ServerURL: "http://\x7f", HTTPClient: http.DefaultClient})
 	_, err := f.FetchOCI(context.Background(), "ns", "name", KindRulesfile, testFetchDigest)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "build artifact server request")
@@ -169,7 +174,7 @@ func TestFetcher_FetchOCI_RequestError(t *testing.T) {
 func TestFetcher_FetchOCI_MissingServerURL(t *testing.T) {
 	for _, kind := range []Kind{KindPlugin, KindRulesfile} {
 		t.Run(string(kind), func(t *testing.T) {
-			fetcher := &Fetcher{HTTPClient: http.DefaultClient}
+			fetcher := downloading(t, &Fetcher{HTTPClient: http.DefaultClient})
 			result, err := fetcher.FetchOCI(t.Context(), "ns", "name", kind, testFetchDigest)
 			require.EqualError(t, err, "OCI artifacts require an artifact server URL; configure --artifact-server-url or ARTIFACT_SERVER_URL")
 			require.Empty(t, result)
@@ -179,11 +184,27 @@ func TestFetcher_FetchOCI_MissingServerURL(t *testing.T) {
 	}
 }
 
+// A fetcher that was given nowhere to download to says so, and asks the server for nothing.
+func TestFetcher_FetchOCI_MissingFilesystem(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("requested an artifact it cannot download")
+	}))
+	t.Cleanup(srv.Close)
+	f := &Fetcher{ServerURL: srv.URL, HTTPClient: srv.Client()}
+
+	result, err := f.FetchOCI(t.Context(), "ns", "name", KindRulesfile, testFetchDigest)
+
+	require.EqualError(t, err, "OCI artifacts require a filesystem to download to")
+	require.Empty(t, result)
+	_, retryable := RequeueDelay(err)
+	require.False(t, retryable)
+}
+
 func TestFetcher_FetchOCI_ClientDoError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	srv.Close() // closed before use: any request against it fails at the transport level
 
-	f := &Fetcher{ServerURL: srv.URL, HTTPClient: srv.Client()}
+	f := downloading(t, &Fetcher{ServerURL: srv.URL, HTTPClient: srv.Client()})
 	_, err := f.FetchOCI(context.Background(), "ns", "name", KindRulesfile, testFetchDigest)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "artifact server request for ns/name")
@@ -203,10 +224,10 @@ func (errBodyTransport) RoundTrip(*http.Request) (*http.Response, error) {
 
 func TestFetcher_FetchOCI_BodyReadError(t *testing.T) {
 	// A body-read failure is permanent and not retryable.
-	f := &Fetcher{ServerURL: "http://example.invalid", HTTPClient: &http.Client{Transport: errBodyTransport{}}}
+	f := downloading(t, &Fetcher{ServerURL: "http://example.invalid", HTTPClient: &http.Client{Transport: errBodyTransport{}}})
 	_, err := f.FetchOCI(context.Background(), "ns", "name", KindRulesfile, testFetchDigest)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "read artifact server response body")
+	assert.Contains(t, err.Error(), "read artifact server response body: body read error")
 	var retryErr *RetryableError
 	assert.NotErrorAs(t, err, &retryErr, "a body-read failure must not be retryable")
 }
@@ -224,7 +245,7 @@ func TestFetcher_FetchOCI_Retryable(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		f := &Fetcher{ServerURL: srv.URL, HTTPClient: srv.Client()}
+		f := downloading(t, &Fetcher{ServerURL: srv.URL, HTTPClient: srv.Client()})
 		_, err := f.FetchOCI(context.Background(), "ns", "name", KindRulesfile, testFetchDigest)
 		require.Error(t, err)
 
@@ -240,7 +261,7 @@ func TestFetcher_FetchOCI_Retryable(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		f := &Fetcher{ServerURL: srv.URL, HTTPClient: srv.Client()}
+		f := downloading(t, &Fetcher{ServerURL: srv.URL, HTTPClient: srv.Client()})
 		_, err := f.FetchOCI(context.Background(), "ns", "name", KindRulesfile, testFetchDigest)
 		require.Error(t, err)
 
@@ -253,7 +274,7 @@ func TestFetcher_FetchOCI_Retryable(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 		srv.Close() // closed before use: any request against it fails at the transport level
 
-		f := &Fetcher{ServerURL: srv.URL, HTTPClient: srv.Client()}
+		f := downloading(t, &Fetcher{ServerURL: srv.URL, HTTPClient: srv.Client()})
 		_, err := f.FetchOCI(context.Background(), "ns", "name", KindRulesfile, testFetchDigest)
 		require.Error(t, err)
 
@@ -270,7 +291,7 @@ func TestFetcher_FetchOCI_Retryable(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		f := &Fetcher{ServerURL: srv.URL, HTTPClient: srv.Client()}
+		f := downloading(t, &Fetcher{ServerURL: srv.URL, HTTPClient: srv.Client()})
 		_, err := f.FetchOCI(context.Background(), "ns", "name", KindRulesfile, testFetchDigest)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "returned 400")
@@ -325,16 +346,17 @@ func TestFetcher_FetchOCI_RequiresConfirmedDigest(t *testing.T) {
 						_, _ = w.Write([]byte("artifact bytes"))
 					}))
 					defer srv.Close()
-					f := &Fetcher{ServerURL: srv.URL, HTTPClient: srv.Client()}
+					f := downloading(t, &Fetcher{ServerURL: srv.URL, HTTPClient: srv.Client()})
 					result, err := f.FetchOCI(context.Background(), "ns", "name", kind, testFetchDigest)
 					assert.EqualValues(t, 1, calls.Load())
 					if tc.servedDigest != testFetchDigest {
 						var retryErr *RetryableError
 						require.ErrorAs(t, err, &retryErr)
-						require.Equal(t, FetchResult{}, result, "unconfirmed bytes must not reach the local store")
+						require.Empty(t, result)
+						require.Empty(t, downloads(t, f), "unconfirmed bytes must not reach the local store")
 					} else {
 						require.NoError(t, err)
-						require.Equal(t, []byte("artifact bytes"), result.Content)
+						require.Equal(t, "artifact bytes", downloaded(t, result))
 					}
 				})
 			}
@@ -357,13 +379,48 @@ func TestFetcher_FetchOCI_RequiresResolvedDigest(t *testing.T) {
 				w.WriteHeader(http.StatusOK)
 			}))
 			defer srv.Close()
-			f := &Fetcher{ServerURL: srv.URL, HTTPClient: srv.Client()}
+			f := downloading(t, &Fetcher{ServerURL: srv.URL, HTTPClient: srv.Client()})
 			result, err := f.FetchOCI(context.Background(), "ns", "name", KindRulesfile, tc.expectedDigest)
 			require.Error(t, err)
-			require.Equal(t, FetchResult{}, result)
+			require.Empty(t, result)
 			var retryErr *RetryableError
 			require.Equal(t, tc.retryable, errors.As(err, &retryErr))
 			require.Zero(t, calls.Load(), "never issue an unversioned request")
+		})
+	}
+}
+
+func TestFetcher_FetchOCI_WriteError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(ArtifactDigestHeader, testFetchDigest)
+		_, _ = w.Write([]byte("artifact bytes"))
+	}))
+	t.Cleanup(srv.Close)
+	f := downloading(t, &Fetcher{ServerURL: srv.URL, HTTPClient: srv.Client()})
+	f.FS = unwritableFS{FileSystem: f.FS}
+
+	result, err := f.FetchOCI(t.Context(), "ns", "name", KindRulesfile, testFetchDigest)
+
+	require.ErrorContains(t, err, "write artifact ns/name: input/output error")
+	_, retryable := RequeueDelay(err)
+	assert.False(t, retryable)
+	assert.Empty(t, result)
+	assert.Empty(t, downloads(t, f))
+}
+
+// What is wrong with the request is reported before what is wrong with the fetcher: a digest that is
+// not resolved yet is retried, whatever else is missing.
+func TestFetcher_FetchOCI_UnresolvedDigestIsRetriedWhateverElseIsMissing(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(srv.Close)
+	for name, f := range map[string]*Fetcher{
+		"no server URL": downloading(t, &Fetcher{HTTPClient: srv.Client()}),
+		"no filesystem": {ServerURL: srv.URL, HTTPClient: srv.Client()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := f.FetchOCI(t.Context(), "ns", "name", KindRulesfile, "")
+			_, retryable := RequeueDelay(err)
+			assert.True(t, retryable, err)
 		})
 	}
 }

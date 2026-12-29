@@ -17,7 +17,6 @@
 package testutil
 
 import (
-	"io/fs"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -33,12 +32,4 @@ func MustArtifactPath(t *testing.T, dirs artifact.ArtifactDirs, name string, art
 	path, err := artifact.ArtifactPath(dirs, name, artifactPriority, medium, kind)
 	require.NoError(t, err)
 	return path
-}
-
-// MustPermFor is artifact.PermFor for a registered kind.
-func MustPermFor(t *testing.T, kind artifact.Kind) fs.FileMode {
-	t.Helper()
-	perm, err := artifact.PermFor(kind)
-	require.NoError(t, err)
-	return perm
 }

@@ -31,8 +31,10 @@ import (
 
 	commonv1alpha1 "github.com/falcosecurity/falco-operator/api/common/v1alpha1"
 	"github.com/falcosecurity/falco-operator/internal/pkg/artifactcache"
+	cachefake "github.com/falcosecurity/falco-operator/internal/pkg/artifactcache/fake"
 	"github.com/falcosecurity/falco-operator/internal/pkg/oci/puller"
 	pullerfake "github.com/falcosecurity/falco-operator/internal/pkg/oci/puller/fake"
+	"github.com/falcosecurity/falco-operator/internal/testutil/testio"
 )
 
 func TestNewManager(t *testing.T) {
@@ -57,8 +59,7 @@ func TestNewManager(t *testing.T) {
 }
 
 func TestManager_EnsureBlob_PinsDigest(t *testing.T) {
-	layer, err := pullerfake.MakeTarGz("plugin.so", []byte("binary content"))
-	require.NoError(t, err)
+	layer := testio.TarGz(testio.TarEntry{Name: "plugin.so", Body: "binary content"})
 
 	tests := []struct {
 		name           string
@@ -208,8 +209,7 @@ func TestManager_EnsureBlob_PinnedPlatformsAndCacheHits(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var err error
-			mockPuller.LayerContent, err = pullerfake.MakeTarGz("artifact", []byte(tt.name))
-			require.NoError(t, err)
+			mockPuller.LayerContent = testio.TarGz(testio.TarEntry{Name: "artifact", Body: tt.name})
 			mockPuller.Result = &puller.RegistryResult{RootDigest: testDigest, Digest: testOtherDigest, Type: tt.ociType}
 			mockPuller.PullCalls = nil
 
@@ -246,8 +246,8 @@ func TestManager_EnsureBlob_ReacquiresBeforeSweep(t *testing.T) {
 	require.NoError(t, cache.Load())
 	ociArt := &commonv1alpha1.OCIArtifact{Image: commonv1alpha1.ImageSpec{Repository: "test/plugin", Tag: "latest"}}
 	path := artifactcache.BlobPath(cache.Dir(), string(KindPlugin), ResolveReference(ociArt), testDigest, "linux", "arm64")
-	require.NoError(t, cache.Store(path, []byte("cached plugin"), 0o755))
-	require.NoError(t, cache.Set(string(KindPlugin), "test-namespace", "old", "linux-arm64", path))
+	require.NoError(t, cachefake.WriteBlob(path, []byte("cached plugin"), 0o755))
+	require.NoError(t, cachefake.Reference(cache, string(KindPlugin), "test-namespace", "old", "linux-arm64", path))
 	require.NoError(t, cache.RemoveAll(string(KindPlugin), "test-namespace", "old"))
 	mockPuller := &pullerfake.MockOCIPuller{}
 	manager := NewManagerWithOptions(fake.NewClientBuilder().WithScheme(createTestScheme(t)).Build(), "test-namespace", WithOCIPuller(mockPuller))
@@ -363,55 +363,6 @@ func TestManager_FetchConfig(t *testing.T) {
 	}
 }
 
-func TestManager_FetchContent(t *testing.T) {
-	const testNamespace = "test-namespace"
-
-	tests := []struct {
-		name        string
-		content     []byte
-		fetchErr    error
-		wantErr     bool
-		wantContent []byte
-	}{
-		{
-			name:        "fetches content successfully",
-			content:     []byte("- rule: sample\n"),
-			wantContent: []byte("- rule: sample\n"),
-		},
-		{
-			name:     "puller error propagates",
-			fetchErr: fmt.Errorf("registry unreachable"),
-			wantErr:  true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			scheme := createTestScheme(t)
-			fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
-
-			mockPuller := &pullerfake.MockOCIPuller{
-				ContentResult:   tt.content,
-				FetchContentErr: tt.fetchErr,
-			}
-			manager := NewManagerWithOptions(fakeClient, testNamespace, WithOCIPuller(mockPuller))
-
-			content, err := manager.FetchContent(context.Background(), &commonv1alpha1.OCIArtifact{
-				Image: commonv1alpha1.ImageSpec{Repository: "example.com/myrules", Tag: "latest"},
-			}, testDigest)
-			assert.Equal(t, []string{"ghcr.io/example.com/myrules@" + testDigest}, mockPuller.FetchContentCalls)
-
-			if tt.wantErr {
-				require.Error(t, err)
-				return
-			}
-			require.NoError(t, err)
-			assert.Equal(t, tt.wantContent, content)
-			require.Len(t, mockPuller.FetchContentCalls, 1)
-		})
-	}
-}
-
 func TestManager_FetchContent_RejectsInvalidDigest(t *testing.T) {
 	for _, digest := range []string{"", "latest", "sha256:short"} {
 		t.Run(digest, func(t *testing.T) {
@@ -422,10 +373,10 @@ func TestManager_FetchContent_RejectsInvalidDigest(t *testing.T) {
 			)
 			content, err := manager.FetchContent(context.Background(), &commonv1alpha1.OCIArtifact{
 				Image: commonv1alpha1.ImageSpec{Repository: "test/rules", Tag: "latest"},
-			}, digest)
+			}, digest, nil)
 			require.ErrorContains(t, err, "pin OCI reference")
 			assert.Nil(t, content)
-			assert.Empty(t, mockPuller.FetchContentCalls)
+			assert.Empty(t, mockPuller.PulledRefs())
 		})
 	}
 }

@@ -67,7 +67,6 @@ func TestResolveRulesfileSources(t *testing.T) {
 		require.Equal(t, "[]", string(sources.InlineRules.Raw))
 		require.Equal(t, "rules", sources.ConfigMapName)
 		require.Equal(t, "old rules", string(sources.ConfigMap.Content))
-		require.EqualValues(t, 0o644, sources.ConfigMap.Perm)
 	})
 
 	for _, tt := range []struct {
@@ -206,7 +205,7 @@ func TestResolveRulesfileSources_ConfigMapSnapshot(t *testing.T) {
 	}
 
 	t.Run("fetches once and detaches the content buffer", func(t *testing.T) {
-		result := FetchResult{Content: []byte("rules"), ContentHash: "content-hash", Perm: 0o644}
+		result := FetchResult{Content: []byte("rules"), ContentHash: "content-hash"}
 		calls := 0
 		fetcher := configMapFetcherFunc(func(gotCtx context.Context, namespace string,
 			gotRef *commonv1alpha1.ConfigMapRef, kind Kind,
@@ -289,14 +288,13 @@ func TestRulesfileSources_OCISpecHash(t *testing.T) {
 	require.NotEqual(t, expected, hash)
 }
 
-func TestRulesfileSources_HashIgnoresTransportFields(t *testing.T) {
+func TestRulesfileSources_HashIgnoresContentHash(t *testing.T) {
 	sources := &RulesfileSources{
 		ConfigMapName: "rules",
-		ConfigMap:     &FetchResult{Content: []byte("rules"), Perm: 0o644, ContentHash: "before"},
+		ConfigMap:     &FetchResult{Content: []byte("rules"), ContentHash: "before"},
 	}
 	before, err := sources.Hash()
 	require.NoError(t, err)
-	sources.ConfigMap.Perm = 0o600
 	sources.ConfigMap.ContentHash = "after"
 	after, err := sources.Hash()
 	require.NoError(t, err)

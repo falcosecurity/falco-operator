@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"testing"
 
 	"github.com/opencontainers/go-digest"
@@ -73,9 +74,9 @@ func TestNode_StoreRulesfile_PreservesOtherSourcesAndFailedWrites(t *testing.T) 
 			oldInline := m.FindInstalled(key, artifact.MediumInline)
 			storeErr := errors.New("filesystem unavailable")
 			if failure == writeFailure {
-				fs.WriteErrFor = map[string]error{artifact.StagingPath(oldInline.Path): storeErr}
+				fs.WriteErrFor = map[string]error{artifact.StagingPattern(filepath.Dir(oldInline.Path)): storeErr}
 			} else {
-				fs.RenameErrFor = map[string]error{artifact.StagingPath(oldInline.Path): storeErr}
+				fs.RenameErrFor = map[string]error{artifact.StagingPattern(filepath.Dir(oldInline.Path)): storeErr}
 			}
 			_, _, err = m.StoreRulesfile(ctx, key.Name, 50, artifact.MediumInline, newContent, &commonv1alpha1.ArtifactMeta{}, true)
 			require.ErrorIs(t, err, storeErr)
@@ -175,11 +176,11 @@ func TestNode_StoreRulesfile_PriorityFailureKeepsInstalledState(t *testing.T) {
 				storeErr := errors.New("filesystem unavailable")
 				switch failure {
 				case writeFailure:
-					fs.WriteErrFor = map[string]error{artifact.StagingPath(newPath): storeErr}
+					fs.WriteErrFor = map[string]error{artifact.StagingPattern(filepath.Dir(newPath)): storeErr}
 				case "move":
 					fs.RenameErrFor = map[string]error{oldFile.Path: storeErr}
 				case replacementFailure:
-					fs.RenameErrFor = map[string]error{artifact.StagingPath(newPath): storeErr}
+					fs.RenameErrFor = map[string]error{artifact.StagingPattern(filepath.Dir(newPath)): storeErr}
 				}
 
 				_, _, err = m.StoreRulesfile(ctx, key.Name, 20, artifact.MediumOCI, newContent, &commonv1alpha1.ArtifactMeta{}, true)
@@ -246,7 +247,7 @@ func TestNode_StoreRulesfile_DuplicateCleanupFailurePreservesDependencies(t *tes
 					duplicate := installed[0]
 					duplicate.Priority = artifactPriority
 					duplicate.Path = testutil.MustArtifactPath(t, store.Dirs, key.Name, artifactPriority, artifact.MediumOCI, artifact.KindRulesfile)
-					require.NoError(t, fs.WriteFile(duplicate.Path, oldContent.Content, oldContent.Perm))
+					require.NoError(t, fs.WriteFile(duplicate.Path, oldContent.Content, 0o644))
 					installed = append(installed, duplicate)
 					duplicates = append(duplicates, duplicate.Path)
 				}
@@ -280,7 +281,7 @@ func TestNode_StoreRulesfile_DuplicateCleanupFailurePreservesDependencies(t *tes
 				// A later failed content update must not discard either surviving revision.
 				failedContent, err := fetcher.FetchInline(ctx, []byte("rejected rules"))
 				require.NoError(t, err)
-				fs.WriteErrFor = map[string]error{artifact.StagingPath(file.Path): ioErr}
+				fs.WriteErrFor = map[string]error{artifact.StagingPattern(filepath.Dir(file.Path)): ioErr}
 				_, _, err = m.StoreRulesfile(ctx, key.Name, 20, artifact.MediumOCI, failedContent, &commonv1alpha1.ArtifactMeta{}, false)
 				require.ErrorIs(t, err, ioErr)
 				for _, name := range []string{"container", "json"} {

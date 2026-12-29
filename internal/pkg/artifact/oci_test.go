@@ -113,17 +113,8 @@ func TestIsExpectedOCIArtifactType(t *testing.T) {
 func TestFetchContent(t *testing.T) {
 	const namespace = "test-namespace"
 
-	secret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: "pull-secret", Namespace: namespace},
-		Data: map[string][]byte{
-			commonv1alpha1.SecretUsernameKey: []byte("user"),
-			commonv1alpha1.SecretPasswordKey: []byte("pass"),
-		},
-	}
-
 	tests := []struct {
 		name            string
-		objects         []client.Object
 		ociArtifact     *commonv1alpha1.OCIArtifact
 		contentResult   []byte
 		fetchContentErr error
@@ -152,35 +143,20 @@ func TestFetchContent(t *testing.T) {
 			},
 			wantErr: "missing-secret",
 		},
-		{
-			name:    "succeeds with auth secret present",
-			objects: []client.Object{secret},
-			ociArtifact: &commonv1alpha1.OCIArtifact{
-				Image: commonv1alpha1.ImageSpec{Repository: "repo/rules", Tag: "latest"},
-				Registry: &commonv1alpha1.RegistryConfig{
-					Auth: &commonv1alpha1.RegistryAuth{SecretRef: &commonv1alpha1.SecretRef{Name: "pull-secret"}},
-				},
-			},
-			contentResult: []byte("rules-content"),
-			wantContent:   []byte("rules-content"),
-		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			builder := fake.NewClientBuilder().WithScheme(createTestScheme(t))
-			if len(tt.objects) > 0 {
-				builder = builder.WithObjects(tt.objects...)
-			}
 			mockPuller := &pullerfake.MockOCIPuller{
-				ContentResult:   tt.contentResult,
-				FetchContentErr: tt.fetchContentErr,
+				RulesContent: tt.contentResult,
+				PullErr:      tt.fetchContentErr,
 			}
 			manager := NewManagerWithOptions(builder.Build(), namespace,
 				WithOCIPuller(mockPuller),
 			)
 
-			got, err := manager.FetchContent(context.Background(), tt.ociArtifact, testDigest)
+			got, err := manager.FetchContent(context.Background(), tt.ociArtifact, testDigest, nil)
 			if tt.wantErr != "" {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tt.wantErr)
@@ -188,6 +164,8 @@ func TestFetchContent(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantContent, got)
+			// The revision resolved is the one pulled, whatever the tag points to by now.
+			assert.Equal(t, []string{"ghcr.io/repo/rules@" + testDigest}, mockPuller.PulledRefs())
 		})
 	}
 }

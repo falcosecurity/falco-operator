@@ -39,3 +39,15 @@ func TestMockFileSystem_Glob_MatchesOnlyPatternInSameDirectory(t *testing.T) {
 		"/rules.d/50-02-other-inline.yaml",
 	}, matches)
 }
+
+// A file made by CreateTemp does not take the name, nor the content, of one that is there.
+func TestMockFileSystem_CreateTempKeepsWhatIsThere(t *testing.T) {
+	m := NewMockFileSystem()
+	m.Files["/d/.tmp/1.tmp"] = []byte("leftover")
+
+	_, name, err := m.CreateTemp("/d/.tmp", "*.tmp", 0o644)
+
+	require.NoError(t, err)
+	require.NotEqual(t, "/d/.tmp/1.tmp", name)
+	require.Equal(t, "leftover", string(m.Files["/d/.tmp/1.tmp"]))
+}

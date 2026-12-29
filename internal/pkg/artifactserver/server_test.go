@@ -54,14 +54,15 @@ import (
 
 	"github.com/falcosecurity/falco-operator/internal/pkg/artifact"
 	"github.com/falcosecurity/falco-operator/internal/pkg/artifactcache"
+	cachefake "github.com/falcosecurity/falco-operator/internal/pkg/artifactcache/fake"
 	"github.com/falcosecurity/falco-operator/internal/pkg/tlsutil"
 )
 
 func seedPlugin(t *testing.T, cache *artifactcache.Cache, ns, name, goos, goarch string, content []byte) {
 	t.Helper()
 	blobPath := artifactcache.BlobPath(cache.Dir(), string(artifact.KindPlugin), ns+"/"+name, "sha256:deadbeef", goos, goarch)
-	require.NoError(t, cache.Store(blobPath, content, 0o755))
-	require.NoError(t, cache.Set(string(artifact.KindPlugin), ns, name, goos+"-"+goarch, blobPath))
+	require.NoError(t, cachefake.WriteBlob(blobPath, content, 0o755))
+	require.NoError(t, cachefake.Reference(cache, string(artifact.KindPlugin), ns, name, goos+"-"+goarch, blobPath))
 }
 
 // servePluginCase and serveRulesfileCase share this shape: seed the cache (or don't), issue one
@@ -175,7 +176,9 @@ func TestServer_ServePlugin(t *testing.T) {
 			name: "indexed but missing from disk returns 503",
 			seed: func(t *testing.T, cache *artifactcache.Cache) {
 				blobPath := artifactcache.BlobPath(cache.Dir(), string(artifact.KindPlugin), "default/json", "sha256:deadbeef", "linux", "amd64")
-				require.NoError(t, cache.Set(string(artifact.KindPlugin), "default", "json", "linux-amd64", blobPath)) // no Store call
+				require.NoError(t, cachefake.WriteBlob(blobPath, []byte("gone soon"), 0o755))
+				require.NoError(t, cachefake.Reference(cache, string(artifact.KindPlugin), "default", "json", "linux-amd64", blobPath))
+				require.NoError(t, os.Remove(blobPath))
 			},
 			path:       "/v1/artifacts/plugins/default/json?os=linux&arch=amd64",
 			wantStatus: http.StatusServiceUnavailable,
@@ -674,8 +677,8 @@ func TestServer_ServeRequestedDigest(t *testing.T) {
 			require.NoError(t, cache.Load())
 			blob := artifactcache.BlobPath(cache.Dir(), variant.artifactType, "repo:tag", expectedDigest, variant.goos, variant.goarch)
 			content := "bytes for " + variant.artifactType + "/" + variant.platform
-			require.NoError(t, cache.Store(blob, []byte(content), 0o644))
-			require.NoError(t, cache.Set(variant.artifactType, "ns", "name", variant.platform, blob))
+			require.NoError(t, cachefake.WriteBlob(blob, []byte(content), 0o644))
+			require.NoError(t, cachefake.Reference(cache, variant.artifactType, "ns", "name", variant.platform, blob))
 			// A plugin index digest is shared across platforms, but the extracted binaries are not.
 			if variant.artifactType == string(artifact.KindPlugin) {
 				otherArch := arm64Arch
@@ -683,8 +686,8 @@ func TestServer_ServeRequestedDigest(t *testing.T) {
 					otherArch = amd64Arch
 				}
 				otherPath := artifactcache.BlobPath(cache.Dir(), string(artifact.KindPlugin), "repo:tag", expectedDigest, "linux", otherArch)
-				require.NoError(t, cache.Store(otherPath, []byte("wrong architecture"), 0o755))
-				require.NoError(t, cache.Set(string(artifact.KindPlugin), "ns", "name", "linux-"+otherArch, otherPath))
+				require.NoError(t, cachefake.WriteBlob(otherPath, []byte("wrong architecture"), 0o755))
+				require.NoError(t, cachefake.Reference(cache, string(artifact.KindPlugin), "ns", "name", "linux-"+otherArch, otherPath))
 			}
 			handler := New(cache).Handler()
 			for _, tc := range []struct {

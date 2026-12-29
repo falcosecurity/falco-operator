@@ -1,0 +1,144 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: plugin-oci-binary-mode
+spec:
+  description: |
+    A plugin binary travels from the registry to the cache of the instance operator, where
+    it is kept readable by the operator only, and from there to the node. The file Falco is
+    given must be the whole binary and must be executable:
+    1. Create a Falco Deployment and a container Plugin CR from an OCI artifact.
+    2. Assert the installed .so has mode 755.
+    3. Assert its bytes on disk hash to the contentHash the sidecar reported.
+    4. Assert Falco loaded it, and nothing is left in the staging directory.
+
+  bindings:
+    - name: falco_name
+      value: falco-plugin-binary-mode
+    - name: plugin_name
+      value: container
+    - name: plugin_file
+      value: /usr/share/falco/plugins/container.so
+
+  steps:
+    - name: Create-falco
+      use:
+        template: ../../common/_step_templates/apply-assert-falco.yaml
+        with:
+          bindings:
+            - name: falco_type
+              value: Deployment
+
+    - name: Install-container-plugin
+      use:
+        template: ../../common/_step_templates/apply-assert-plugin.yaml
+        with:
+          bindings:
+            - name: plugin_oci_repo
+              value: falco-test/plugin-container
+            - name: plugin_oci_tag
+              value: latest
+            - name: plugin_oci_registry
+              value: registry.oci-registry.svc.cluster.local:5000
+            - name: plugin_plain_http
+              value: true
+
+    - name: Assert-binary-is-executable
+      description: The mode of a plugin, not the private mode of the blob it was served from.
+      try:
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: FALCO_NAME
+                value: ($falco_name)
+              - name: FILE_PATH
+                value: ($plugin_file)
+            content: bash ../../common/scripts/check_file_mode_on_node.sh
+            check:
+              (json_parse($stdout).mode): '755'
+
+    - name: Assert-binary-is-whole
+      description: The bytes on disk are the bytes the sidecar hashed while it downloaded them.
+      try:
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: FALCO_NAME
+                value: ($falco_name)
+              - name: FILE_PATH
+                value: ($plugin_file)
+            content: bash ../../common/scripts/check_file_checksum_on_node.sh
+            outputs:
+              - name: plugin_checksum
+                value: (json_parse($stdout).checksum)
+        - assert:
+            resource:
+              apiVersion: artifact.falcosecurity.dev/v1alpha1
+              kind: ArtifactNode
+              metadata:
+                namespace: ($namespace)
+              status:
+                (artifacts[?kind == 'Plugin' && name == $plugin_name]):
+                  - (installedArtifacts[0].medium): oci
+                    (installedArtifacts[0].contentHash): ($plugin_checksum)
+
+    - name: Assert-plugin-loaded-in-falco
+      description: Falco's /versions REST API reports the plugin as loaded, and no download is left staged.
+      try:
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: FALCO_NAME
+                value: ($falco_name)
+              - name: PLUGIN_NAME
+                value: ($plugin_name)
+            content: bash ../../common/scripts/check_falco_plugin_loaded.sh
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: FALCO_NAME
+                value: ($falco_name)
+              - name: DIR
+                value: /usr/share/falco/plugins/.tmp
+              - name: FILE_PATTERN
+                value: .tmp
+            content: bash ../../common/scripts/check_file_absent_on_node.sh
+
+    - name: Delete-plugin
+      description: Delete the Plugin CR and require its binary to be removed.
+      try:
+        - delete:
+            ref:
+              apiVersion: artifact.falcosecurity.dev/v1alpha1
+              kind: Plugin
+              name: ($plugin_name)
+              namespace: ($namespace)
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: FALCO_NAME
+                value: ($falco_name)
+              - name: DIR
+                value: /usr/share/falco/plugins
+              - name: EXPECTED_FILE
+                value: (join('', [$plugin_name, '.so']))
+              - name: SHOULD_EXIST
+                value: 'false'
+            content: bash ../../common/scripts/assert_file_on_node.sh
+
+  catch:
+    - description: Capture debug snapshot on failure
+      script:
+        env:
+          - name: TEST_NAME
+            value: plugin-oci-binary-mode
+          - name: NAMESPACE
+            value: ($namespace)
+          - name: OPERATOR_NAMESPACE
+            value: falco-operator
+        content: bash ../../common/scripts/debug_snapshot.sh

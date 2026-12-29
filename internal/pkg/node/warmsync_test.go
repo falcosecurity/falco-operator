@@ -19,6 +19,7 @@ package node
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -374,7 +375,7 @@ func TestWarmSync_PrunesTheAggregateButLeavesTheBinaryToTheSweep(t *testing.T) {
 			original := string(fs.Files[config.Path])
 			// The node's ArtifactNode exists and assigns nothing.
 			cl := fake.NewClientBuilder().WithScheme(testutil.Scheme(t, artifactv1alpha1.AddToScheme)).WithObjects(assignedNode(namespace, "node")).Build()
-			fs.WriteErrFor = map[string]error{artifact.StagingPath(config.Path): assert.AnError}
+			fs.WriteErrFor = map[string]error{artifact.StagingPattern(filepath.Dir(config.Path)): assert.AnError}
 			after := warmNode(t, cl, store, versions, namespace, "node")
 
 			require.Error(t, after.runWarmSync(ctx))
@@ -801,4 +802,22 @@ func TestWarmSync_KeepsTheConfigOfAPluginAnInstalledRulesfileRequires(t *testing
 			assert.Contains(t, fs.Files, binary.Path)
 		})
 	}
+}
+
+func TestWarmSync_DiscardsInterruptedDownloads(t *testing.T) {
+	fs := fsfake.NewMockFileSystem()
+	store := &artifact.LocalStore{FS: fs, Dirs: warmSyncDirs}
+	installed, err := artifact.ArtifactPath(warmSyncDirs, "container", 50, artifact.MediumOCI, artifact.KindPlugin)
+	require.NoError(t, err)
+	// Named as the previous version of the sidecar named the file it staged.
+	leftover := filepath.Join(filepath.Dir(installed), ".tmp", filepath.Base(installed)+".tmp")
+	fs.Files[installed] = []byte("plugin")
+	fs.Files[leftover] = []byte("half a plug")
+	cl := fake.NewClientBuilder().WithScheme(testutil.Scheme(t, artifactv1alpha1.AddToScheme)).Build()
+	n := warmNode(t, cl, store, compatfake.NewMockVersionsFetcher(nil), "ns", "minikube")
+
+	require.NoError(t, n.runWarmSync(t.Context()))
+
+	assert.NotContains(t, fs.Files, leftover)
+	assert.Contains(t, fs.Files, installed)
 }

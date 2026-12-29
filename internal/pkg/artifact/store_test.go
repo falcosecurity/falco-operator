@@ -20,6 +20,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -37,14 +39,42 @@ type interruptedWriteFS struct {
 	partial bool
 }
 
-func (f interruptedWriteFS) WriteFile(name string, data []byte, perm os.FileMode) error {
+func (f interruptedWriteFS) CreateTemp(dir, pattern string, perm os.FileMode) (io.WriteCloser, string, error) {
+	file, path, err := f.FileSystem.CreateTemp(dir, pattern, perm)
+	return interruptedFile{WriteCloser: file, partial: f.partial}, path, err
+}
+
+type interruptedFile struct {
+	io.WriteCloser
+	partial bool
+}
+
+func (f interruptedFile) Write(data []byte) (int, error) {
 	if f.partial {
 		data = data[:len(data)/2]
 	}
-	if err := f.FileSystem.WriteFile(name, data, perm); err != nil {
-		return err
+	if _, err := f.WriteCloser.Write(data); err != nil {
+		return 0, err
+	}
+	if err := f.WriteCloser.Close(); err != nil {
+		return 0, err
 	}
 	panic("interrupted after staging write")
+}
+
+// stagedFiles returns whatever is in the staging directory of the artifacts in the directory of path.
+func stagedFiles(t *testing.T, path string) []string {
+	t.Helper()
+	staging := filepath.Dir(StagingPattern(filepath.Dir(path)))
+	entries, err := os.ReadDir(staging)
+	if !errors.Is(err, fs.ErrNotExist) {
+		require.NoError(t, err)
+	}
+	staged := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		staged = append(staged, filepath.Join(staging, entry.Name()))
+	}
+	return staged
 }
 
 func TestLocalStore_InterruptedWrite(t *testing.T) {
@@ -58,10 +88,10 @@ func TestLocalStore_InterruptedWrite(t *testing.T) {
 					if artifactType == KindPlugin {
 						medium = MediumOCI
 					}
-					old := FetchResult{Content: []byte("old"), ContentHash: sha256hex([]byte("old")), Perm: mustPermFor(t, artifactType)}
-					updated := FetchResult{Content: []byte("new"), ContentHash: sha256hex([]byte("new")), Perm: old.Perm}
+					old := FetchResult{Content: []byte("old"), ContentHash: sha256hex([]byte("old"))}
+					updated := FetchResult{Content: []byte("new"), ContentHash: sha256hex([]byte("new"))}
 					reference := filepath.Join(t.TempDir(), "permissions")
-					require.NoError(t, os.WriteFile(reference, old.Content, old.Perm))
+					require.NoError(t, os.WriteFile(reference, old.Content, mustPermFor(t, artifactType)))
 					referenceInfo, err := os.Stat(reference)
 					require.NoError(t, err)
 					var current *File
@@ -76,8 +106,8 @@ func TestLocalStore_InterruptedWrite(t *testing.T) {
 					})
 
 					finalPath := mustArtifactPath(t, store.Dirs, "test", 50, medium, artifactType)
-					stagedPath := StagingPath(finalPath)
-					staged, err := os.ReadFile(stagedPath)
+					require.Len(t, stagedFiles(t, finalPath), 1)
+					staged, err := os.ReadFile(stagedFiles(t, finalPath)[0])
 					require.NoError(t, err)
 					expected := updated.Content
 					if partial {
@@ -93,10 +123,11 @@ func TestLocalStore_InterruptedWrite(t *testing.T) {
 						}
 					}
 
-					// A fresh store discovers committed files only, without promoting the candidate.
+					// A fresh store discovers committed files only: the candidate is discarded, not promoted.
 					store = &LocalStore{FS: filesystem.NewOSFileSystem(), Dirs: store.Dirs}
 					snapshot, err := store.ScanAll(t.Context(), artifactType)
 					require.NoError(t, err)
+					require.Empty(t, stagedFiles(t, finalPath))
 					if installed {
 						require.Len(t, snapshot["test"], 1)
 						assert.Equal(t, old.ContentHash, snapshot["test"][0].ContentHash)
@@ -113,8 +144,8 @@ func TestLocalStore_InterruptedWrite(t *testing.T) {
 					assert.Equal(t, updated.Content, data)
 					info, err := os.Stat(finalPath)
 					require.NoError(t, err)
-					assert.Equal(t, referenceInfo.Mode().Perm(), info.Mode().Perm(), "preserve WriteFile permissions, including the process umask")
-					require.NoFileExists(t, stagedPath)
+					assert.Equal(t, referenceInfo.Mode().Perm(), info.Mode().Perm(), "an installed file has the mode any file written by the process has, umask included")
+					require.Empty(t, stagedFiles(t, finalPath))
 					action, _, err := store.Store(t.Context(), file, "test", 50, artifactType, medium, updated)
 					require.NoError(t, err)
 					assert.Equal(t, StoreActionUnchanged, action)
@@ -139,13 +170,13 @@ func TestLocalStore_RemoveAfterInterruptedWrite(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			store := &LocalStore{FS: filesystem.NewOSFileSystem(), Dirs: ArtifactDirs{Config: dir, Rulesfile: dir, Plugin: dir}}
-			old := FetchResult{Content: []byte("old"), ContentHash: sha256hex([]byte("old")), Perm: mustPermFor(t, tc.artifactType)}
+			old := FetchResult{Content: []byte("old"), ContentHash: sha256hex([]byte("old"))}
 			_, current, err := store.Store(t.Context(), nil, "test", 50, tc.artifactType, tc.medium, old)
 			require.NoError(t, err)
 			store.FS = interruptedWriteFS{FileSystem: store.FS}
 			require.Panics(t, func() {
 				_, _, _ = store.Store(t.Context(), current, "test", 50, tc.artifactType, tc.medium,
-					FetchResult{Content: []byte("new"), ContentHash: sha256hex([]byte("new")), Perm: old.Perm})
+					FetchResult{Content: []byte("new"), ContentHash: sha256hex([]byte("new"))})
 			})
 			store = &LocalStore{FS: filesystem.NewOSFileSystem(), Dirs: store.Dirs}
 			snapshot, err := store.ScanAll(t.Context(), tc.artifactType)
@@ -156,7 +187,7 @@ func TestLocalStore_RemoveAfterInterruptedWrite(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, remaining, 1)
 			assert.True(t, remaining[0].IsDir(), "deleting the committed file must leave no active artifact")
-			require.FileExists(t, StagingPath(current.Path))
+			require.Empty(t, stagedFiles(t, current.Path), "the scan discards what the interrupted write left")
 			snapshot, err = store.ScanAll(t.Context(), tc.artifactType)
 			require.NoError(t, err)
 			assert.Empty(t, snapshot)
@@ -174,11 +205,11 @@ func TestLocalStore_StagingDirectoryFailure(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store, mockFS := newTestStore()
-			old := FetchResult{Content: []byte("old"), ContentHash: sha256hex([]byte("old")), Perm: 0o644}
+			old := FetchResult{Content: []byte("old"), ContentHash: sha256hex([]byte("old"))}
 			_, current, err := store.Store(t.Context(), nil, "test", 50, KindConfig, MediumInline, old)
 			require.NoError(t, err)
 			mockFS.MkdirErr = assert.AnError
-			updated := FetchResult{Content: []byte("new"), ContentHash: sha256hex([]byte("new")), Perm: old.Perm}
+			updated := FetchResult{Content: []byte("new"), ContentHash: sha256hex([]byte("new"))}
 			action, file, err := store.Store(t.Context(), current, "test", tc.priority, KindConfig, MediumInline, updated)
 			require.ErrorIs(t, err, assert.AnError)
 			assert.Equal(t, StoreActionNone, action)
@@ -230,7 +261,6 @@ func TestLocalStore_Store_PriorityChange(t *testing.T) {
 	action, newFile, err := store.Store(context.Background(), current, "test", newPriority, KindRulesfile, MediumOCI, FetchResult{
 		Content:     content,
 		ContentHash: hash,
-		Perm:        0o644,
 	})
 
 	require.NoError(t, err)
@@ -266,7 +296,6 @@ func TestLocalStore_Store_ContentAndPriorityChangeTogether(t *testing.T) {
 	action, newFile, err := store.Store(context.Background(), current, "test", newPriority, KindRulesfile, MediumOCI, FetchResult{
 		Content:     newContent,
 		ContentHash: newHash,
-		Perm:        0o644,
 	})
 
 	require.NoError(t, err)
@@ -284,8 +313,8 @@ func TestLocalStore_Store_PriorityChangeDoesNotLeaveOldPath(t *testing.T) {
 	for _, kind := range []Kind{KindRulesfile, KindConfig} {
 		t.Run(string(kind), func(t *testing.T) {
 			store, mockFS := newTestStore()
-			old := FetchResult{Content: []byte("old"), ContentHash: sha256hex([]byte("old")), Perm: 0o644}
-			updated := FetchResult{Content: []byte("new"), ContentHash: sha256hex([]byte("new")), Perm: 0o644}
+			old := FetchResult{Content: []byte("old"), ContentHash: sha256hex([]byte("old"))}
+			updated := FetchResult{Content: []byte("new"), ContentHash: sha256hex([]byte("new"))}
 			_, current, err := store.Store(t.Context(), nil, "test", 50, kind, MediumInline, old)
 			require.NoError(t, err)
 			mockFS.RemoveErrFor = map[string]error{current.Path: errors.New("cannot unlink old file")}
@@ -308,7 +337,7 @@ func TestLocalStore_StoreRepairsTrackedContent(t *testing.T) {
 		for _, state := range []string{"intact", "corrupt", "missing", "unreadable"} {
 			t.Run(string(source.kind)+"/"+state, func(t *testing.T) {
 				store, mockFS := newTestStore()
-				result := FetchResult{Content: []byte("expected"), ContentHash: sha256hex([]byte("expected")), Perm: mustPermFor(t, source.kind)}
+				result := FetchResult{Content: []byte("expected"), ContentHash: sha256hex([]byte("expected"))}
 				_, current, err := store.Store(t.Context(), nil, "artifact", 10, source.kind, source.medium, result)
 				require.NoError(t, err)
 				switch state {

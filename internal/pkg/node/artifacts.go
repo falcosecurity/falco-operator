@@ -283,8 +283,9 @@ func (n *Node) Verify(ctx context.Context, f *artifact.File) (bool, error) {
 	return n.disk.Verify(ctx, f)
 }
 
-// ScanAll is a read-only passthrough to the underlying ArtifactStore.ScanAll; it doesn't touch
-// the registry, so no locking is needed for correctness.
+// ScanAll is a passthrough to the underlying ArtifactStore.ScanAll, which also removes the
+// downloads a previous process left unfinished: it must not be called while anything is being
+// fetched or stored. It doesn't touch the registry, so no locking is needed for correctness.
 func (n *Node) ScanAll(ctx context.Context, kind artifact.Kind) (map[string][]artifactv1alpha1.InstalledArtifact, error) {
 	return n.disk.ScanAll(ctx, kind)
 }

@@ -17,7 +17,16 @@
 package node
 
 import (
+	"context"
+	"errors"
+	"io"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -32,8 +41,10 @@ import (
 	commonv1alpha1 "github.com/falcosecurity/falco-operator/api/common/v1alpha1"
 	"github.com/falcosecurity/falco-operator/internal/pkg/artifact"
 	compatfake "github.com/falcosecurity/falco-operator/internal/pkg/compat/fake"
+	"github.com/falcosecurity/falco-operator/internal/pkg/filesystem"
 	fsfake "github.com/falcosecurity/falco-operator/internal/pkg/filesystem/fake"
 	"github.com/falcosecurity/falco-operator/internal/testutil"
+	"github.com/falcosecurity/falco-operator/internal/testutil/testio"
 )
 
 func TestNode_ApplyPlugin_ProtectsInstalledOwnership(t *testing.T) {
@@ -71,7 +82,7 @@ func TestNode_ApplyPlugin_ProtectsInstalledOwnership(t *testing.T) {
 			}
 			before, err := store.Read(ctx, config.Path)
 			require.NoError(t, err)
-			writes := len(fs.WriteCalls)
+			files := maps.Clone(fs.Files)
 
 			err = apply(t, m, withBinary(candidate, "candidate binary"))
 
@@ -88,7 +99,7 @@ func TestNode_ApplyPlugin_ProtectsInstalledOwnership(t *testing.T) {
 			if scenario != blockedRename {
 				require.NoError(t, m.RemovePluginConfig(ctx, candidate), "a different owner cannot remove the installed entry")
 			}
-			assert.Len(t, fs.WriteCalls, writes, "rejected ownership must not write a binary or config")
+			assert.Equal(t, files, fs.Files, "rejected ownership must not change a binary or config, nor leave the download behind")
 			after, err := store.Read(ctx, config.Path)
 			require.NoError(t, err)
 			assert.Equal(t, before, after)
@@ -447,4 +458,104 @@ func TestNode_ApplyPlugin_ChangesTheInitConfigSource(t *testing.T) {
 	assert.Nil(t, apimeta.FindStatusCondition(status.Conditions, commonv1alpha1.ConditionResolvedRefs.String()))
 	testutil.RequireCondition(t, status.Conditions, commonv1alpha1.ConditionConfigProgrammed.String(),
 		metav1.ConditionTrue, artifact.ReasonConfigProgrammed)
+}
+
+// newDownloadingNode is a node that downloads from srv to directories of its own on disk, and stores
+// through what wrap makes of its store.
+func newDownloadingNode(t *testing.T, srv *httptest.Server, wrap func(artifact.ArtifactStore) artifact.ArtifactStore) (*Node, artifact.ArtifactDirs) {
+	t.Helper()
+	root := t.TempDir()
+	dirs := artifact.ArtifactDirs{Plugin: filepath.Join(root, "plugins"), Rulesfile: filepath.Join(root, "rules"), Config: filepath.Join(root, "config")}
+	fsys := filesystem.NewOSFileSystem()
+	n := newTestNodeOver(wrap(&artifact.LocalStore{FS: fsys, Dirs: dirs}), compatfake.NewMockVersionsFetcher(nil))
+	n.fetcher = &artifact.Fetcher{K8sClient: n.cl, ServerURL: srv.URL, HTTPClient: srv.Client(), FS: fsys, Dirs: dirs}
+	return n, dirs
+}
+
+// A plugin is downloaded to a file that is moved into place, which gives it the mode of its kind.
+// The node leaves no download behind, whether it installed it or found it installed already.
+func TestNode_ApplyPlugin_DownloadsToAFileItDoesNotLeaveBehind(t *testing.T) {
+	testio.Umask(t, 0o022)
+	downloads := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		downloads++
+		w.Header().Set(artifact.ArtifactDigestHeader, r.URL.Query().Get("digest"))
+		_, _ = io.WriteString(w, "plugin binary")
+	}))
+	t.Cleanup(srv.Close)
+	n, dirs := newDownloadingNode(t, srv, func(store artifact.ArtifactStore) artifact.ArtifactStore { return store })
+	plugin := withBinary(testPlugin("plugin-cr"), "sha256:"+strings.Repeat("a", 64))
+
+	for attempt, state := range []string{"installed", "found installed"} {
+		require.NoError(t, apply(t, n, plugin), state)
+
+		require.Equal(t, attempt+1, downloads, state)
+		installed := n.FindInstalled(artifact.RefOf(artifact.KindPlugin, plugin), artifact.MediumOCI)
+		require.NotNil(t, installed, state)
+		info, err := os.Stat(installed.Path)
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o755), info.Mode().Perm(), state)
+		content, err := os.ReadFile(installed.Path)
+		require.NoError(t, err)
+		assert.Equal(t, "plugin binary", string(content), state)
+		left, err := os.ReadDir(filepath.Dir(artifact.StagingPattern(dirs.Plugin)))
+		require.NoError(t, err)
+		assert.Empty(t, left, state)
+	}
+	assert.NoDirExists(t, filepath.Dir(artifact.StagingPattern(dirs.Rulesfile)), "a plugin is not downloaded next to the rulesfiles")
+}
+
+// refusingStore refuses to store anything, and does not touch what it was given.
+type refusingStore struct{ artifact.ArtifactStore }
+
+func (refusingStore) Store(context.Context, *artifact.File, string, int32, artifact.Kind, artifact.Medium,
+	artifact.FetchResult) (artifact.StoreAction, *artifact.File, error) {
+	return artifact.StoreActionNone, nil, errors.New("refused")
+}
+
+// The download is the node's to discard, whatever the store made of it.
+func TestNode_ApplyPlugin_DiscardsADownloadThatWasNotStored(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(artifact.ArtifactDigestHeader, r.URL.Query().Get("digest"))
+		_, _ = io.WriteString(w, "plugin binary")
+	}))
+	t.Cleanup(srv.Close)
+	n, dirs := newDownloadingNode(t, srv, func(store artifact.ArtifactStore) artifact.ArtifactStore { return refusingStore{store} })
+
+	err := apply(t, n, withBinary(testPlugin("plugin-cr"), "sha256:"+strings.Repeat("a", 64)))
+
+	require.ErrorContains(t, err, "refused")
+	left, err := os.ReadDir(filepath.Dir(artifact.StagingPattern(dirs.Plugin)))
+	require.NoError(t, err)
+	assert.Empty(t, left)
+}
+
+// countingOCIFetcher counts the downloads of the fetcher it wraps.
+type countingOCIFetcher struct {
+	artifact.ArtifactFetcher
+	calls *int
+}
+
+func (f countingOCIFetcher) FetchOCI(ctx context.Context, ns, name string, kind artifact.Kind, digest string) (artifact.FetchResult, error) {
+	*f.calls++
+	return f.ArtifactFetcher.FetchOCI(ctx, ns, name, kind, digest)
+}
+
+// What was installed is recorded with the revision it was fetched for, so it is not fetched again.
+func TestNode_ApplyPlugin_DoesNotDownloadAgainWhatItInstalledForTheSameSpec(t *testing.T) {
+	n := newTestNodeOver(&artifact.LocalStore{FS: filesystem.NewOSFileSystem(), Dirs: artifact.ArtifactDirs{
+		Plugin: t.TempDir(), Rulesfile: t.TempDir(), Config: t.TempDir(),
+	}}, compatfake.NewMockVersionsFetcher(nil))
+	calls := 0
+	n.fetcher = countingOCIFetcher{ArtifactFetcher: n.fetcher, calls: &calls}
+	plugin := withBinary(testPlugin("plugin-cr"), "binary")
+	plugin.Status.ArtifactMeta.SpecHash = "spec-v1"
+
+	require.NoError(t, apply(t, n, plugin))
+	require.NoError(t, apply(t, n, plugin))
+
+	assert.Equal(t, 1, calls)
+	installed := n.FindInstalled(artifact.RefOf(artifact.KindPlugin, plugin), artifact.MediumOCI)
+	require.NotNil(t, installed)
+	assert.Equal(t, "spec-v1", installed.SpecHash)
 }

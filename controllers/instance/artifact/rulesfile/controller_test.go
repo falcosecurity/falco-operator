@@ -24,6 +24,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -53,12 +54,14 @@ import (
 	"github.com/falcosecurity/falco-operator/controllers/instance/artifact/shared"
 	"github.com/falcosecurity/falco-operator/internal/pkg/artifact"
 	"github.com/falcosecurity/falco-operator/internal/pkg/artifactcache"
+	cachefake "github.com/falcosecurity/falco-operator/internal/pkg/artifactcache/fake"
 	"github.com/falcosecurity/falco-operator/internal/pkg/artifactserver"
 	"github.com/falcosecurity/falco-operator/internal/pkg/controllerhelper"
 	"github.com/falcosecurity/falco-operator/internal/pkg/index"
 	"github.com/falcosecurity/falco-operator/internal/pkg/oci/puller"
 	pullerfake "github.com/falcosecurity/falco-operator/internal/pkg/oci/puller/fake"
 	"github.com/falcosecurity/falco-operator/internal/testutil"
+	"github.com/falcosecurity/falco-operator/internal/testutil/testio"
 )
 
 const (
@@ -72,7 +75,7 @@ const (
 
 func testOCIArtifact() *commonv1alpha1.OCIArtifact {
 	return &commonv1alpha1.OCIArtifact{
-		Image: commonv1alpha1.ImageSpec{Repository: "ghcr.io/test/rulesfile", Tag: "latest"},
+		Image: commonv1alpha1.ImageSpec{Repository: "test/rulesfile", Tag: "latest"},
 	}
 }
 
@@ -176,10 +179,10 @@ func TestReconcile_MissingCacheOwner(t *testing.T) {
 			paths := make([]string, 0, len(platforms))
 			for _, platform := range platforms {
 				path := artifactcache.BlobPath(cacheDir, string(artifact.KindRulesfile), "repo:tag", testRulesfileDigest, "", "")
-				require.NoError(t, r.cache.Store(path, []byte("retained content"), 0o644))
-				require.NoError(t, r.cache.Set(string(artifact.KindRulesfile), testutil.TestNamespace, testRulesfileName, platform, path))
+				require.NoError(t, cachefake.WriteBlob(path, []byte("retained content"), 0o644))
+				require.NoError(t, cachefake.Reference(r.cache, string(artifact.KindRulesfile), testutil.TestNamespace, testRulesfileName, platform, path))
 				if scenario == sharedBlob {
-					require.NoError(t, r.cache.Set(string(artifact.KindRulesfile), testutil.TestNamespace, "other", platform, path))
+					require.NoError(t, cachefake.Reference(r.cache, string(artifact.KindRulesfile), testutil.TestNamespace, "other", platform, path))
 				}
 				paths = append(paths, path)
 			}
@@ -285,11 +288,11 @@ func TestSetupWithManager_ReconcilesPersistedCacheOwners(t *testing.T) {
 			require.NoError(t, seed.Load())
 			missingPath := artifactcache.BlobPath(seed.Dir(), string(artifact.KindRulesfile), "deleted:tag", testRulesfileDigest, "", "")
 			sharedPath := artifactcache.BlobPath(seed.Dir(), string(artifact.KindRulesfile), "shared:tag", testRulesfileDigest, "", "")
-			require.NoError(t, seed.Store(missingPath, []byte("deleted content"), 0o644))
-			require.NoError(t, seed.Store(sharedPath, []byte("surviving content"), 0o644))
-			require.NoError(t, seed.Set(string(artifact.KindRulesfile), tc.namespace, "missing", "", missingPath))
-			require.NoError(t, seed.Set(string(artifact.KindRulesfile), tc.namespace, "missing-shared", "", sharedPath))
-			require.NoError(t, seed.Set(string(artifact.KindRulesfile), tc.namespace, survivor.Name, "", sharedPath))
+			require.NoError(t, cachefake.WriteBlob(missingPath, []byte("deleted content"), 0o644))
+			require.NoError(t, cachefake.WriteBlob(sharedPath, []byte("surviving content"), 0o644))
+			require.NoError(t, cachefake.Reference(seed, string(artifact.KindRulesfile), tc.namespace, "missing", "", missingPath))
+			require.NoError(t, cachefake.Reference(seed, string(artifact.KindRulesfile), tc.namespace, "missing-shared", "", sharedPath))
+			require.NoError(t, cachefake.Reference(seed, string(artifact.KindRulesfile), tc.namespace, survivor.Name, "", sharedPath))
 			cache := artifactcache.NewCache(seed.Dir(), artifactcache.WithEvictionGracePeriod(0))
 			require.NoError(t, cache.Load())
 			r := NewRulesfileAggregatorReconciler(mgr.GetClient(), scheme, events.NewFakeRecorder(100), cache)
@@ -646,8 +649,8 @@ func TestHandleDeletion_EvictsCacheEntry(t *testing.T) {
 	r := newTestReconcilerWithCacheAndPuller(t, nil, cacheDir, rf)
 
 	blobPath := filepath.Join(cacheDir, "blobs", "own")
-	require.NoError(t, r.cache.Store(blobPath, []byte("x"), 0o644))
-	require.NoError(t, r.cache.Set(string(artifact.KindRulesfile), testutil.TestNamespace, testRulesfileName, "", blobPath))
+	require.NoError(t, cachefake.WriteBlob(blobPath, []byte("x"), 0o644))
+	require.NoError(t, cachefake.Reference(r.cache, string(artifact.KindRulesfile), testutil.TestNamespace, testRulesfileName, "", blobPath))
 
 	// No node lists or reports on this Rulesfile, so the deletion evicts the cache entry.
 	_, err := shared.HandleDeletion(context.Background(), r.aggregation(), rf)
@@ -667,9 +670,9 @@ func TestHandleDeletion_SharedBlobSurvivesEviction(t *testing.T) {
 	// Two Rulesfile CRs reference the same content-addressed blob; deleting one decrements
 	// the refcount and leaves the file in place.
 	sharedBlob := filepath.Join(cacheDir, "blobs", "shared")
-	require.NoError(t, r.cache.Store(sharedBlob, []byte("y"), 0o644))
-	require.NoError(t, r.cache.Set(string(artifact.KindRulesfile), testutil.TestNamespace, testRulesfileName, "", sharedBlob))
-	require.NoError(t, r.cache.Set(string(artifact.KindRulesfile), testutil.TestNamespace, "other-rulesfile", "", sharedBlob))
+	require.NoError(t, cachefake.WriteBlob(sharedBlob, []byte("y"), 0o644))
+	require.NoError(t, cachefake.Reference(r.cache, string(artifact.KindRulesfile), testutil.TestNamespace, testRulesfileName, "", sharedBlob))
+	require.NoError(t, cachefake.Reference(r.cache, string(artifact.KindRulesfile), testutil.TestNamespace, "other-rulesfile", "", sharedBlob))
 
 	_, err := shared.HandleDeletion(context.Background(), r.aggregation(), rf)
 	require.NoError(t, err)
@@ -691,8 +694,8 @@ func TestHandleDeletion_NodesRemaining_DoesNotEvictCache(t *testing.T) {
 	r := newTestReconcilerWithCacheAndPuller(t, nil, cacheDir, rf, rfNode)
 
 	blobPath := filepath.Join(cacheDir, "blobs", "own")
-	require.NoError(t, r.cache.Store(blobPath, []byte("x"), 0o644))
-	require.NoError(t, r.cache.Set(string(artifact.KindRulesfile), testutil.TestNamespace, testRulesfileName, "", blobPath))
+	require.NoError(t, cachefake.WriteBlob(blobPath, []byte("x"), 0o644))
+	require.NoError(t, cachefake.Reference(r.cache, string(artifact.KindRulesfile), testutil.TestNamespace, testRulesfileName, "", blobPath))
 
 	_, err := shared.HandleDeletion(context.Background(), r.aggregation(), rf)
 	require.NoError(t, err)
@@ -740,8 +743,7 @@ func TestFetchAndCacheArtifactMeta_OCICacheMiss(t *testing.T) {
 		ConfigResult: &puller.ArtifactConfig{
 			Requirements: []puller.ArtifactRequirement{{Name: "engine_version", Version: "0.36.0"}},
 		},
-		ConfigDigest:  testRulesfileDigest,
-		ContentResult: nil, // no content
+		ConfigDigest: testRulesfileDigest,
 	}
 	rf := newTestRulesfile(withRulesfileOCI())
 	rf.Spec.OCIArtifact.Image.Repository = "test/rulesfile"
@@ -750,7 +752,7 @@ func TestFetchAndCacheArtifactMeta_OCICacheMiss(t *testing.T) {
 	err := r.fetchAndCacheArtifactMeta(context.Background(), rf)
 	require.NoError(t, err)
 	assert.Len(t, mockPuller.FetchConfigCalls, 1)
-	assert.Equal(t, []string{"ghcr.io/test/rulesfile@" + testRulesfileDigest}, mockPuller.FetchContentCalls)
+	assert.Equal(t, []string{"ghcr.io/test/rulesfile@" + testRulesfileDigest}, mockPuller.PulledRefs())
 	require.NotNil(t, rf.Status.ArtifactMeta)
 	assert.Equal(t, testRulesfileDigest, rf.Status.ArtifactMeta.Digest)
 	require.Len(t, rf.Status.ArtifactMeta.Requirements, 1)
@@ -775,9 +777,9 @@ func TestFetchAndCacheArtifactMeta_OCIContentFetchError(t *testing.T) {
 	// The content layer is the only source of required_engine_version and
 	// required_plugin_versions, so a content fetch error is fatal and metadata is not persisted.
 	mockPuller := &pullerfake.MockOCIPuller{
-		ConfigResult:    &puller.ArtifactConfig{},
-		ConfigDigest:    testRulesfileDigest,
-		FetchContentErr: fmt.Errorf("content layer missing"),
+		ConfigResult: &puller.ArtifactConfig{},
+		ConfigDigest: testRulesfileDigest,
+		PullErr:      fmt.Errorf("content layer missing"),
 	}
 	rf := newTestRulesfile(withRulesfileOCI())
 	r, _ := newTestReconcilerWithPuller(t, mockPuller, rf)
@@ -787,16 +789,17 @@ func TestFetchAndCacheArtifactMeta_OCIContentFetchError(t *testing.T) {
 	assert.Contains(t, err.Error(), "content layer missing")
 	assert.Nil(t, rf.Status.ArtifactMeta, "must not persist metadata computed from an incomplete fetch")
 	testutil.RequireEvents(t, r.recorder.(*events.FakeRecorder).Events,
-		[]string{"Warning OCIArtifactProgramFailed Failed to fetch OCI content layer: content layer missing"})
+		[]string{`Warning OCIArtifactProgramFailed Failed to fetch OCI content layer: pull "ghcr.io/test/rulesfile@` +
+			testRulesfileDigest + `" (` + goruntime.GOOS + "/" + goruntime.GOARCH + `): content layer missing`})
 }
 
 func TestFetchAndCacheArtifactMeta_OCIWithContentRequirements(t *testing.T) {
 	// Content YAML declares engine version requirement.
 	yamlContent := []byte(testEngine22Rules)
 	mockPuller := &pullerfake.MockOCIPuller{
-		ConfigResult:  &puller.ArtifactConfig{},
-		ConfigDigest:  testRulesfileDigest,
-		ContentResult: yamlContent,
+		ConfigResult: &puller.ArtifactConfig{},
+		ConfigDigest: testRulesfileDigest,
+		RulesContent: yamlContent,
 	}
 	rf := newTestRulesfile(withRulesfileOCI())
 	r, _ := newTestReconcilerWithPuller(t, mockPuller, rf)
@@ -924,8 +927,8 @@ func TestFetchAndCacheArtifactMeta_AllDocumentsAndRetry(t *testing.T) {
 			rf := newTestRulesfile(withRulesfileOCI(), withRulesfileConfigMapRef(cm.Name),
 				withInlineRules(tc.inlineRules))
 			mockPuller := &pullerfake.MockOCIPuller{
-				ConfigDigest:  testRulesfileDigest,
-				ContentResult: []byte("- required_engine_version: 0\n---\n- required_plugin_versions:\n    - name: container\n      version: 0.7.0\n"),
+				ConfigDigest: testRulesfileDigest,
+				RulesContent: []byte("- required_engine_version: 0\n---\n- required_plugin_versions:\n    - name: container\n      version: 0.7.0\n"),
 			}
 			r, cl := newTestReconcilerWithPuller(t, mockPuller, rf, cm)
 			require.NoError(t, r.fetchAndCacheArtifactMeta(ctx, rf))
@@ -933,7 +936,7 @@ func TestFetchAndCacheArtifactMeta_AllDocumentsAndRetry(t *testing.T) {
 			assert.Equal(t, []commonv1alpha1.ArtifactMetaDependency{{Name: "container", Version: "0.7.0"}}, rf.Status.ArtifactMeta.Dependencies)
 			previousMeta, previousHash := rf.Status.ArtifactMeta.DeepCopy(), rf.Status.ArtifactMetaSourcesHash
 			require.NoError(t, r.fetchAndCacheArtifactMeta(ctx, rf))
-			assert.Len(t, mockPuller.FetchContentCalls, 1, "unchanged inputs must remain a cache hit")
+			assert.Len(t, mockPuller.PulledRefs(), 1, "unchanged inputs must remain a cache hit")
 
 			cm.Data[commonv1alpha1.ConfigMapRulesKey] = "- required_engine_version: 0\n---\nkey: [unclosed"
 			require.NoError(t, cl.Update(ctx, cm))
@@ -1398,8 +1401,7 @@ func TestFetchAndCacheArtifactMeta_OCIWithDependencies(t *testing.T) {
 				},
 			},
 		},
-		ConfigDigest:  testRulesfileDigest,
-		ContentResult: nil,
+		ConfigDigest: testRulesfileDigest,
 	}
 	rf := newTestRulesfile(withRulesfileOCI())
 	r, _ := newTestReconcilerWithPuller(t, mockPuller, rf)
@@ -1510,8 +1512,8 @@ func TestFetchAndCacheBinary_FastPath(t *testing.T) {
 	ref := artifact.ResolveReference(rf.Spec.OCIArtifact)
 	const digest = testRulesfileDigest
 	blobPath := artifactcache.BlobPath(cacheDir, string(artifact.KindRulesfile), ref, digest, "", "")
-	require.NoError(t, r.cache.Store(blobPath, []byte("rule content"), 0o644))
-	require.NoError(t, r.cache.Set(string(artifact.KindRulesfile), testutil.TestNamespace, testRulesfileName, "", blobPath))
+	require.NoError(t, cachefake.WriteBlob(blobPath, []byte("rule content"), 0o644))
+	require.NoError(t, cachefake.Reference(r.cache, string(artifact.KindRulesfile), testutil.TestNamespace, testRulesfileName, "", blobPath))
 
 	rf.Status.ArtifactMeta = &commonv1alpha1.ArtifactMeta{Digest: digest}
 
@@ -1530,8 +1532,7 @@ func TestFetchAndCacheBinary_SlowPath(t *testing.T) {
 	cacheDir := t.TempDir()
 	rf := newTestRulesfile(withRulesfileOCI())
 
-	tarGz, err := pullerfake.MakeTarGz("rules.yml", []byte("- rule: test"))
-	require.NoError(t, err)
+	tarGz := testio.TarGz(testio.TarEntry{Name: "rules.yml", Body: "- rule: test"})
 
 	mockPuller := &pullerfake.MockOCIPuller{
 		ResolveDigestResult: testRulesfileDigest,
@@ -1562,23 +1563,37 @@ func TestFetchAndCacheBinary_PullError(t *testing.T) {
 	assert.Contains(t, err.Error(), "registry down")
 }
 
+// The requirements are read from the rulesfile, which then cannot be served: the reconcile fails.
 func TestReconcile_FetchAndCacheBinaryError(t *testing.T) {
-	// fetchAndCacheArtifactMeta succeeds and sets Status.ArtifactMeta.Digest.
-	// fetchAndCacheBlob uses that digest as knownDigest → skips ResolveDigest,
-	// goes straight to Pull → Pull fails.
-	cacheDir := t.TempDir()
 	rf := newTestRulesfile(withRulesfileOCI())
-	node := newTestNode()
+	mockPuller := &pullerfake.MockOCIPuller{ConfigResult: &puller.ArtifactConfig{}, ConfigDigest: testRulesfileDigest}
+	cacheDir := t.TempDir()
+	r := newTestReconcilerWithCacheAndPuller(t, mockPuller, cacheDir, rf, newTestNode())
+	// The index cannot be written, so the reference to the blob cannot be recorded.
+	require.NoError(t, os.Mkdir(filepath.Join(cacheDir, "index.json.tmp"), 0o750))
 
+	_, err := r.Reconcile(context.Background(), testutil.Request(testRulesfileName))
+
+	require.ErrorContains(t, err, "cache rulesfile blob")
+	assert.Len(t, mockPuller.PulledRefs(), 1)
+}
+
+// A reconcile reads the rulesfile for its requirements and serves it, with one pull.
+func TestReconcile_PullsTheRulesfileOnce(t *testing.T) {
+	rf := newTestRulesfile(withRulesfileOCI())
 	mockPuller := &pullerfake.MockOCIPuller{
 		ConfigResult: &puller.ArtifactConfig{},
 		ConfigDigest: testRulesfileDigest,
-		PullErr:      fmt.Errorf("registry down"),
+		RulesContent: []byte("- required_engine_version: 15\n"),
 	}
-	r := newTestReconcilerWithCacheAndPuller(t, mockPuller, cacheDir, rf, node)
+	r := newTestReconcilerWithCacheAndPuller(t, mockPuller, t.TempDir(), rf, newTestNode())
+
 	_, err := r.Reconcile(context.Background(), testutil.Request(testRulesfileName))
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "registry down")
+
+	require.NoError(t, err)
+	assert.Len(t, mockPuller.PulledRefs(), 1)
+	_, ok := r.cache.Lookup(string(artifact.KindRulesfile), testutil.TestNamespace, testRulesfileName, "")
+	assert.True(t, ok)
 }
 
 type referenceConfigPuller struct {
@@ -1658,7 +1673,7 @@ func TestFetchAndCacheArtifactMeta_LocalChangesKeepResolvedDigest(t *testing.T) 
 			require.Equal(t, originalOCI, rf.Spec.OCIArtifact, "pinning must not mutate the requested spec")
 			require.NotEqual(t, previousSourcesHash, rf.Status.ArtifactMetaSourcesHash)
 			require.Equal(t, pinnedRef, mockPuller.FetchConfigCalls[len(mockPuller.FetchConfigCalls)-1])
-			require.Equal(t, pinnedRef, mockPuller.FetchContentCalls[len(mockPuller.FetchContentCalls)-1])
+			require.Equal(t, pinnedRef, mockPuller.PulledRefs()[len(mockPuller.PulledRefs())-1])
 			require.Equal(t, []commonv1alpha1.ArtifactMetaDependency{{Name: "container", Version: "1.0.0"}}, rf.Status.ArtifactMeta.Dependencies)
 			var wantRequirements []commonv1alpha1.ArtifactMetaRequirement
 			if rf.Spec.ConfigMapRef != nil {
@@ -1685,7 +1700,7 @@ func TestFetchAndCacheArtifactMeta_LocalChangesKeepResolvedDigest(t *testing.T) 
 	require.Equal(t, newDigest, recreated.Status.ArtifactMeta.Digest)
 	require.Equal(t, originalSpecHash, recreated.Status.ArtifactMeta.SpecHash)
 	require.Equal(t, tagRef, mockPuller.FetchConfigCalls[len(mockPuller.FetchConfigCalls)-1])
-	require.Equal(t, "ghcr.io/test/rulesfile@"+newDigest, mockPuller.FetchContentCalls[len(mockPuller.FetchContentCalls)-1])
+	require.Equal(t, "ghcr.io/test/rulesfile@"+newDigest, mockPuller.PulledRefs()[len(mockPuller.PulledRefs())-1])
 }
 
 func TestFetchAndCacheArtifactMeta_PinnedFetchFailurePreservesAggregate(t *testing.T) {
@@ -1711,7 +1726,7 @@ func TestFetchAndCacheArtifactMeta_PinnedFetchFailurePreservesAggregate(t *testi
 		},
 		{
 			name:         "content unavailable",
-			fail:         func(p *pullerfake.MockOCIPuller) { p.FetchContentErr = fmt.Errorf("content unavailable") },
+			fail:         func(p *pullerfake.MockOCIPuller) { p.PullErr = fmt.Errorf("content unavailable") },
 			wantErr:      "content unavailable",
 			contentCalls: 2,
 		},
@@ -1737,14 +1752,14 @@ func TestFetchAndCacheArtifactMeta_PinnedFetchFailurePreservesAggregate(t *testi
 			pinnedRef := "ghcr.io/test/rulesfile@" + testRulesfileDigest
 			require.Equal(t, []string{artifact.ResolveReference(rf.Spec.OCIArtifact), pinnedRef}, mockPuller.FetchConfigCalls,
 				"a failed pinned fetch must not fall back to the tag")
-			require.Len(t, mockPuller.FetchContentCalls, tc.contentCalls)
-			for _, ref := range mockPuller.FetchContentCalls {
+			require.Len(t, mockPuller.PulledRefs(), tc.contentCalls)
+			for _, ref := range mockPuller.PulledRefs() {
 				require.Equal(t, pinnedRef, ref)
 			}
 
 			// A later successful retry applies the local change at the same OCI revision.
 			mockPuller.FetchConfigErr = nil
-			mockPuller.FetchContentErr = nil
+			mockPuller.PullErr = nil
 			mockPuller.ConfigDigest = testRulesfileDigest
 			require.NoError(t, r.fetchAndCacheArtifactMeta(ctx, rf))
 			require.Equal(t, testRulesfileDigest, rf.Status.ArtifactMeta.Digest)
@@ -1752,7 +1767,7 @@ func TestFetchAndCacheArtifactMeta_PinnedFetchFailurePreservesAggregate(t *testi
 			require.Equal(t, []commonv1alpha1.ArtifactMetaRequirement{{Name: "engine_version", Version: "22"}}, rf.Status.ArtifactMeta.Requirements)
 			require.NotEqual(t, previousHash, rf.Status.ArtifactMetaSourcesHash)
 			require.Equal(t, pinnedRef, mockPuller.FetchConfigCalls[len(mockPuller.FetchConfigCalls)-1])
-			require.Equal(t, pinnedRef, mockPuller.FetchContentCalls[len(mockPuller.FetchContentCalls)-1])
+			require.Equal(t, pinnedRef, mockPuller.PulledRefs()[len(mockPuller.PulledRefs())-1])
 		})
 	}
 }

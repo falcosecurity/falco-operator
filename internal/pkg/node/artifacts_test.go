@@ -120,7 +120,7 @@ func TestNode_SeedInstalled_ThenFindInstalled(t *testing.T) {
 func TestNode_UpdateInstalledSpecHash_SetsSpecHashOnCachedEntry(t *testing.T) {
 	m := newTestNode()
 	result := artifact.FetchResult{
-		Content: []byte("hello"), ContentHash: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", Perm: 0o644,
+		Content: []byte("hello"), ContentHash: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
 	}
 	key := artifact.Ref{Kind: artifact.KindRulesfile, Name: "my-rules"}
 	_, _, err := m.StoreRulesfile(context.Background(), "my-rules", 50, artifact.MediumOCI, result, &commonv1alpha1.ArtifactMeta{}, true)

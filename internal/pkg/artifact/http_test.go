@@ -103,7 +103,7 @@ func TestArtifactHTTPClient_DownloadTimeoutAndRetry(t *testing.T) {
 				}
 				client := NewHTTPClient(500*time.Millisecond, nil, ca)
 				t.Cleanup(client.CloseIdleConnections)
-				fetcher := &Fetcher{HTTPClient: client, ServerURL: server.URL}
+				fetcher := downloading(t, &Fetcher{HTTPClient: client, ServerURL: server.URL})
 				// This watchdog is longer than the client deadline: it must not be what
 				// releases FetchOCI if the production timeout is accidentally removed.
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -111,7 +111,7 @@ func TestArtifactHTTPClient_DownloadTimeoutAndRetry(t *testing.T) {
 				result, err := fetcher.FetchOCI(ctx, "ns", "slow", KindRulesfile, testFetchDigest)
 				require.ErrorIs(t, err, context.DeadlineExceeded)
 				require.NoError(t, ctx.Err(), "the client, not the test watchdog, must cancel the request")
-				assert.Empty(t, result.Content, "partial response bytes must never be installable")
+				assert.Empty(t, result, "partial response bytes must never be installable")
 				select {
 				case <-started:
 				default:
@@ -124,11 +124,11 @@ func TestArtifactHTTPClient_DownloadTimeoutAndRetry(t *testing.T) {
 				}
 				result, err = fetcher.FetchOCI(ctx, "ns", "healthy", KindRulesfile, testFetchDigest)
 				require.NoError(t, err, "a later request must succeed with the same client")
-				assert.Equal(t, "complete rules", string(result.Content))
+				assert.Equal(t, "complete rules", downloaded(t, result))
 				stalled.Store(false)
 				result, err = fetcher.FetchOCI(ctx, "ns", "slow", KindRulesfile, testFetchDigest)
 				require.NoError(t, err, "the original artifact must recover without recreating the client")
-				assert.Equal(t, "complete rules", string(result.Content))
+				assert.Equal(t, "complete rules", downloaded(t, result))
 			})
 		}
 	}

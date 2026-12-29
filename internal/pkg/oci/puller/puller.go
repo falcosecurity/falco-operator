@@ -17,20 +17,17 @@
 package puller
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"runtime"
 	"sync"
 
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/content"
-	"oras.land/oras-go/v2/content/memory"
 	"oras.land/oras-go/v2/registry/remote"
 	"oras.land/oras-go/v2/registry/remote/auth"
 	"oras.land/oras-go/v2/registry/remote/retry"
@@ -48,9 +45,6 @@ type Puller interface {
 	// ResolveDigest resolves the current OCI manifest digest for ref without downloading any content.
 	// It is a cheap HEAD-equivalent call suitable for cache validation.
 	ResolveDigest(ctx context.Context, ref string, creds auth.CredentialFunc, opts *RegistryOptions) (string, error)
-	// FetchContent downloads the content layer for ref and returns the extracted file bytes without writing to disk.
-	// For rulesfile artifacts this is the raw YAML.
-	FetchContent(ctx context.Context, ref string, creds auth.CredentialFunc, opts *RegistryOptions) ([]byte, error)
 }
 
 // OciPuller implements the Puller interface for OCI artifacts.
@@ -109,7 +103,9 @@ func (p *OciPuller) newRepository(ref string, creds auth.CredentialFunc, opts *R
 	return repo, nil
 }
 
-// Pull resolves ref to its artifact layer and copies the compressed layer payload into dst.
+// Pull resolves ref to its artifact layer and streams the compressed layer payload into dst, without
+// holding it in memory. The payload is verified against its digest as it is written, so what dst holds
+// is only valid when Pull returns no error.
 //
 // Ref format follows: REGISTRY/REPO[:TAG|@DIGEST]. Ex. localhost:5000/hello:latest.
 // When opts is non-nil it overrides the puller defaults entirely.
@@ -123,28 +119,22 @@ func (p *OciPuller) Pull(ctx context.Context, ref, os, arch string, creds auth.C
 		return nil, fmt.Errorf("unable to create new repository with ref %s: %w", ref, err)
 	}
 
-	copyRef := repo.Reference.String()
-
 	refDesc, err := repo.Resolve(ctx, repo.Reference.Reference)
 	if err != nil {
 		return nil, err
 	}
 
-	copyOpts := oras.CopyOptions{
-		CopyGraphOptions: oras.CopyGraphOptions{Concurrency: 1},
-	}
+	desc := refDesc
 	if refDesc.MediaType == v1.MediaTypeImageIndex {
-		copyOpts.WithTargetPlatform(&v1.Platform{OS: os, Architecture: arch})
+		desc, err = oras.Resolve(ctx, repo, refDesc.Digest.String(), oras.ResolveOptions{
+			TargetPlatform: &v1.Platform{OS: os, Architecture: arch},
+		})
+		if err != nil {
+			return nil, fmt.Errorf("unable to select platform %s/%s of artifact %s: %w", os, arch, ref, err)
+		}
 	}
 
-	localTarget := oras.Target(memory.New())
-	desc, err := oras.Copy(ctx, repo, copyRef, localTarget, copyRef, copyOpts)
-	if err != nil {
-		return nil, fmt.Errorf("unable to pull artifact %s with tag %s from repo %s: %w",
-			repo.Reference.Repository, repo.Reference.Reference, repo.Reference.Repository, err)
-	}
-
-	manifest, err := manifestFromDesc(ctx, localTarget, &desc)
+	manifest, err := manifestFromDesc(ctx, repo, &desc)
 	if err != nil {
 		return nil, err
 	}
@@ -162,11 +152,11 @@ func (p *OciPuller) Pull(ctx context.Context, ref, os, arch string, creds auth.C
 		return nil, fmt.Errorf("unknown media type: %q", layerDesc.MediaType)
 	}
 
-	layerReader, err := localTarget.Fetch(ctx, layerDesc)
+	layerReader, err := repo.Fetch(ctx, layerDesc)
 	if err != nil {
 		return nil, fmt.Errorf("unable to fetch layer for %s: %w", ref, err)
 	}
-	if err := copyAndClose(dst, layerReader); err != nil {
+	if err := copyVerified(dst, layerReader, &layerDesc); err != nil {
 		return nil, fmt.Errorf("unable to read layer for %s: %w", ref, err)
 	}
 
@@ -178,15 +168,10 @@ func (p *OciPuller) Pull(ctx context.Context, ref, os, arch string, creds auth.C
 	}, nil
 }
 
-func manifestFromDesc(ctx context.Context, target oras.Target, desc *v1.Descriptor) (*v1.Manifest, error) {
-	descReader, err := target.Fetch(ctx, *desc)
+func manifestFromDesc(ctx context.Context, target descriptorFetcher, desc *v1.Descriptor) (*v1.Manifest, error) {
+	descBytes, err := fetchBytes(ctx, target, desc)
 	if err != nil {
 		return nil, fmt.Errorf("unable to fetch descriptor with digest %q: %w", desc.Digest, err)
-	}
-
-	descBytes, err := readAndClose(descReader, desc)
-	if err != nil {
-		return nil, fmt.Errorf("unable to read bytes from descriptor: %w", err)
 	}
 
 	var manifest v1.Manifest
@@ -212,13 +197,14 @@ func readAndClose(reader io.ReadCloser, desc *v1.Descriptor) ([]byte, error) {
 	return data, nil
 }
 
-func copyAndClose(dst io.Writer, reader io.ReadCloser) error {
-	_, copyErr := io.Copy(dst, reader)
-	closeErr := reader.Close()
-	if copyErr != nil {
-		return copyErr
+// copyVerified copies the content desc describes from reader to dst, and fails unless its size and digest match.
+func copyVerified(dst io.Writer, reader io.ReadCloser, desc *v1.Descriptor) error {
+	defer reader.Close()
+	verified := content.NewVerifyReader(reader, *desc)
+	if _, err := io.Copy(dst, verified); err != nil {
+		return err
 	}
-	return closeErr
+	return verified.Verify()
 }
 
 // FetchConfig retrieves only the OCI config layer (manifest.Config) for ref without
@@ -321,26 +307,61 @@ func (p *OciPuller) ResolveDigest(ctx context.Context, ref string, creds auth.Cr
 	return string(desc.Digest), nil
 }
 
-// FetchContent downloads the artifact content layer for ref and returns the extracted file bytes.
-// For rulesfile artifacts the layer is a tar.gz archive containing a single YAML file.
-func (p *OciPuller) FetchContent(ctx context.Context, ref string, creds auth.CredentialFunc, opts *RegistryOptions) ([]byte, error) {
-	var compressed bytes.Buffer
-	if _, err := p.Pull(ctx, ref, runtime.GOOS, runtime.GOARCH, creds, opts, &compressed); err != nil {
-		return nil, fmt.Errorf("pull content for %q: %w", ref, err)
-	}
-	file, err := common.ExtractSingleFileFromTarGz(ctx, &compressed, 0)
+// ExtractError is the error of PullFile for a layer that was pulled but cannot be extracted.
+type ExtractError struct{ Err error }
+
+func (e *ExtractError) Error() string { return e.Err.Error() }
+func (e *ExtractError) Unwrap() error { return e.Err }
+
+// PullFile pulls the artifact layer of ref with p and writes the one file it holds to dst. The layer
+// is a tar.gz archive, extracted as it arrives: it is held neither in memory nor on disk. What dst
+// holds is only valid when PullFile returns no error, since the layer is known to be the one asked
+// for, and the archive to be acceptable, only once all of it has been read. An *ExtractError, for a
+// layer that was pulled but whose file could not be extracted or written, comes with the result.
+func PullFile(ctx context.Context, p Puller, ref, os, arch string, creds auth.CredentialFunc, opts *RegistryOptions, dst io.Writer) (*RegistryResult, error) {
+	layer, pulled := io.Pipe()
+	extracted := make(chan error, 1)
+	go func() { extracted <- extractLayer(ctx, dst, layer) }()
+
+	result, err := p.Pull(ctx, ref, os, arch, creds, opts, pulled)
+	pulled.CloseWithError(err)
+	extractErr := <-extracted
 	if err != nil {
-		return nil, fmt.Errorf("extract content for %q: %w", ref, err)
+		return nil, err
 	}
-	return file.Content, nil
+	if result == nil {
+		return nil, fmt.Errorf("puller returned nil result for %q", ref)
+	}
+	if extractErr != nil {
+		// With the result: what the artifact is matters more than what is wrong with its layer.
+		return result, &ExtractError{Err: extractErr}
+	}
+	return result, nil
+}
+
+// extractLayer writes the one file of layer to dst, and reads layer to its end whatever it holds:
+// the pull that writes it must reach the end to tell whether the layer is the one asked for, which
+// matters more than what is wrong with its content.
+func extractLayer(ctx context.Context, dst io.Writer, layer io.Reader) error {
+	err := common.ExtractSingleFileFromTarGz(ctx, dst, layer)
+	_, _ = io.Copy(io.Discard, layer)
+	return err
 }
 
 type descriptorFetcher interface {
 	Fetch(context.Context, v1.Descriptor) (io.ReadCloser, error)
 }
 
-// fetchBytes fetches the content of desc from target and returns it as a byte slice.
+// maxMetadataBytes is the largest manifest, index or config held in memory, which is what ORAS allows
+// one when it copies an artifact.
+const maxMetadataBytes = 4 << 20
+
+// fetchBytes fetches the content of desc from target and returns it as a byte slice. It is for
+// metadata only: a layer is streamed, by Pull.
 func fetchBytes(ctx context.Context, target descriptorFetcher, desc *v1.Descriptor) ([]byte, error) {
+	if desc.Size > maxMetadataBytes {
+		return nil, fmt.Errorf("descriptor %q is %d bytes, more than the %d allowed for metadata", desc.Digest, desc.Size, maxMetadataBytes)
+	}
 	r, err := target.Fetch(ctx, *desc)
 	if err != nil {
 		return nil, err

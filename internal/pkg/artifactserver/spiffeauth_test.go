@@ -46,6 +46,7 @@ import (
 	instancev1alpha1 "github.com/falcosecurity/falco-operator/api/instance/v1alpha1"
 	"github.com/falcosecurity/falco-operator/internal/pkg/artifact"
 	"github.com/falcosecurity/falco-operator/internal/pkg/artifactcache"
+	cachefake "github.com/falcosecurity/falco-operator/internal/pkg/artifactcache/fake"
 	"github.com/falcosecurity/falco-operator/internal/pkg/tlsutil"
 )
 
@@ -190,8 +191,8 @@ func TestServer_SPIFFEAuthorizer(t *testing.T) {
 					goos, goarch, platform = "linux", "amd64", "linux-amd64"
 				}
 				path := artifactcache.BlobPath(cache.Dir(), string(r.kind), namespace+"/"+artifactName, rootDigest, goos, goarch)
-				require.NoError(t, cache.Store(path, []byte(namespace+"/"+r.route), 0o644))
-				require.NoError(t, cache.Set(string(r.kind), namespace, artifactName, platform, path))
+				require.NoError(t, cachefake.WriteBlob(path, []byte(namespace+"/"+r.route), 0o644))
+				require.NoError(t, cachefake.Reference(cache, string(r.kind), namespace, artifactName, platform, path))
 			}
 		}
 

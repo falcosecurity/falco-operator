@@ -55,7 +55,7 @@ type indexKey struct {
 // under cacheDir for restart resilience. It is the shared coordination point between the writer
 // reconcilers (Plugin/Rulesfile aggregator controllers) and the reader (artifactserver.Server),
 // which run in the same process and share one *Cache instance. Blob content under blobs/ is
-// addressed via BlobPath/Store/ReadPerm; Cache owns the index/refcount/eviction layer on top.
+// addressed via BlobPath/Ensure/ReadPerm; Cache owns the index/refcount/eviction layer on top.
 type Cache struct {
 	mu       sync.RWMutex
 	cacheDir string
@@ -68,6 +68,10 @@ type Cache struct {
 	// to the ordinary disk-orphan sweep path (findOrphanCandidates), which is self-healing.
 	derefTimes          map[string]time.Time
 	evictionGracePeriod time.Duration
+
+	// fetching holds the files that blobs are being fetched into. A fetch can take longer than a
+	// sweep waits before it removes a file that is not referenced, and such a file is not one.
+	fetching map[string]struct{}
 }
 
 // Option configures optional Cache behavior.
@@ -87,6 +91,7 @@ func NewCache(cacheDir string, opts ...Option) *Cache {
 		index:               make(map[indexKey]string),
 		refs:                make(map[string]int),
 		derefTimes:          make(map[string]time.Time),
+		fetching:            make(map[string]struct{}),
 		evictionGracePeriod: DefaultEvictionGracePeriod,
 	}
 	for _, opt := range opts {
@@ -208,7 +213,7 @@ func (c *Cache) LookupDigest(artifactType, namespace, name, platformKey, digest 
 
 // BlobExists reports whether blobPath is still known to the cache: either actively referenced
 // by an index entry, or dereferenced but still within its eviction grace period. A blob written
-// to disk but not yet indexed (e.g. a crash between Store and Set) reports false.
+// to disk but not yet indexed (e.g. a crash before it was indexed) reports false.
 func (c *Cache) BlobExists(blobPath string) bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -219,20 +224,11 @@ func (c *Cache) BlobExists(blobPath string) bool {
 	return pending
 }
 
-// Set records that (artifactType, namespace, name, platformKey) now resolves to blobPath, which
-// must already exist on disk. If a different blob was previously indexed at this slot, its
-// reference count is decremented and, if it drops to zero, becomes eligible for eviction (see
-// derefLocked). blobPath itself is (re)referenced, canceling any pending eviction for it. The
-// updated index is then persisted to the snapshot file.
-func (c *Cache) Set(artifactType, namespace, name, platformKey, blobPath string) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	return c.setLocked(indexKey{artifactType, namespace, name, platformKey}, blobPath)
-}
-
-// setLocked persists the next index before publishing it in memory or evicting old blobs.
-// Caller must hold c.mu.
+// setLocked records that key now resolves to blobPath, which must already exist on disk. If a
+// different blob was previously indexed at this slot, its reference count is decremented and, if it
+// drops to zero, becomes eligible for eviction (see derefLocked). blobPath itself is (re)referenced,
+// canceling any pending eviction for it. The next index is persisted before it is published in
+// memory or old blobs are evicted. Caller must hold c.mu.
 func (c *Cache) setLocked(key indexKey, blobPath string) error {
 	old, exists := c.index[key]
 	if exists && old == blobPath {
@@ -256,8 +252,8 @@ func (c *Cache) setLocked(key indexKey, blobPath string) error {
 
 // RemoveAll removes every index entry for (artifactType, namespace, name), across all
 // platformKey variants (a Plugin CR can have several (os,arch) entries under one name),
-// evicting each now-unreferenced blob the same way Set does. No-op (no error, no persist)
-// if nothing is indexed for this CR.
+// evicting each now-unreferenced blob the same way a changed reference does (see derefLocked).
+// No-op (no error, no persist) if nothing is indexed for this CR.
 func (c *Cache) RemoveAll(artifactType, namespace, name string) error {
 	// Most reconciles have nothing to evict. Keep that path read-only and allocation-free.
 	c.mu.RLock()
@@ -332,7 +328,7 @@ func (c *Cache) derefLocked(blobPath string) {
 }
 
 // persistIndexLocked writes index to the snapshot file atomically (tmp file, then rename),
-// same pattern as Store's blob writes. Caller must hold c.mu.
+// same pattern as blob writes. Caller must hold c.mu.
 func (c *Cache) persistIndexLocked(index map[indexKey]string) error {
 	entries := make([]snapshotEntry, 0, len(index))
 	for key, blobPath := range index {

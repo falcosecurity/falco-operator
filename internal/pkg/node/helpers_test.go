@@ -18,8 +18,7 @@ package node
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -61,14 +60,9 @@ func newTestFetcher(cl client.Client) *testFetcher {
 	return &testFetcher{Fetcher: &artifact.Fetcher{K8sClient: cl}}
 }
 
-func (f *testFetcher) FetchOCI(_ context.Context, _, _ string, kind artifact.Kind, digest string) (artifact.FetchResult, error) {
-	perm, err := artifact.PermFor(kind)
-	if err != nil {
-		return artifact.FetchResult{}, err
-	}
+func (f *testFetcher) FetchOCI(_ context.Context, _, _ string, _ artifact.Kind, digest string) (artifact.FetchResult, error) {
 	content := []byte(digest)
-	sum := sha256.Sum256(content)
-	return artifact.FetchResult{Content: content, ContentHash: hex.EncodeToString(sum[:]), Perm: perm}, nil
+	return artifact.FetchResult{Content: content, ContentHash: testutil.SHA256Hex(content)}, nil
 }
 
 // inlineConfig is a Config in namespace whose one source is inline data, already processed by the
@@ -298,4 +292,12 @@ func installTestRulesfile(t *testing.T, m *Node, key artifact.Ref,
 	_, _, err = m.StoreRulesfile(t.Context(), key.Name, 50, artifact.MediumOCI, content,
 		&commonv1alpha1.ArtifactMeta{Dependencies: dependencies}, false)
 	require.NoError(t, err)
+}
+
+// assertNothingStaged fails when a file is left staged for an artifact in the directory of path.
+func assertNothingStaged(t *testing.T, fs *fsfake.MockFileSystem, path string) {
+	t.Helper()
+	staged, err := fs.Glob(artifact.StagingPattern(filepath.Dir(path)))
+	require.NoError(t, err)
+	require.Empty(t, staged)
 }

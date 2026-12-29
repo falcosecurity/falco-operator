@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http/httptest"
+	"path/filepath"
 	"runtime"
 	"testing"
 	"time"
@@ -45,6 +46,7 @@ import (
 	"github.com/falcosecurity/falco-operator/controllers/artifact/shared"
 	"github.com/falcosecurity/falco-operator/internal/pkg/artifact"
 	"github.com/falcosecurity/falco-operator/internal/pkg/artifactcache"
+	cachefake "github.com/falcosecurity/falco-operator/internal/pkg/artifactcache/fake"
 	"github.com/falcosecurity/falco-operator/internal/pkg/artifactserver"
 	"github.com/falcosecurity/falco-operator/internal/pkg/common"
 	compatfake "github.com/falcosecurity/falco-operator/internal/pkg/compat/fake"
@@ -962,7 +964,7 @@ func TestEnsurePluginConfig(t *testing.T) {
 				mockFS := fsfake.NewMockFileSystem()
 				path := testutil.MustArtifactPath(t, artifact.DefaultArtifactDirs(), "plugins-config",
 					priority.MaxPriority, artifact.MediumInline, artifact.KindConfig)
-				mockFS.WriteErrFor = map[string]error{artifact.StagingPath(path): tt.writeErr}
+				mockFS.WriteErrFor = map[string]error{artifact.StagingPattern(filepath.Dir(path)): tt.writeErr}
 				r.node = nodetest.NewTestNodeOn(t, cl, mockFS, r.recorder, nodetest.WithFetcher(r.fetcher))
 			}
 
@@ -1562,15 +1564,15 @@ func TestEnsurePlugin_WaitsForExpectedOCIDigest(t *testing.T) {
 			newDigest := digest.FromString("new OCI manifest").String()
 			oldPath := artifactcache.BlobPath(cache.Dir(), string(artifact.KindPlugin), "artifact:old", oldDigest, goos, goarch)
 			newPath := artifactcache.BlobPath(cache.Dir(), string(artifact.KindPlugin), "artifact:new", newDigest, goos, goarch)
-			require.NoError(t, cache.Store(oldPath, []byte("old artifact bytes"), 0o755))
-			require.NoError(t, cache.Set(string(artifact.KindPlugin), "default", "artifact", platform, oldPath))
+			require.NoError(t, cachefake.WriteBlob(oldPath, []byte("old artifact bytes"), 0o755))
+			require.NoError(t, cachefake.Reference(cache, string(artifact.KindPlugin), "default", "artifact", platform, oldPath))
 
 			srv := httptest.NewServer(artifactserver.New(cache).Handler())
 			defer srv.Close()
 			fs := fsfake.NewMockFileSystem()
 			cl := fake.NewClientBuilder().WithScheme(testutil.Scheme(t, artifactv1alpha1.AddToScheme)).
 				WithObjects(testutil.NewTestArtifactNode()).WithStatusSubresource(&artifactv1alpha1.ArtifactNode{}).Build()
-			fetcher := &artifact.Fetcher{ServerURL: srv.URL, HTTPClient: srv.Client()}
+			fetcher := &artifact.Fetcher{ServerURL: srv.URL, HTTPClient: srv.Client(), FS: fs, Dirs: artifact.DefaultArtifactDirs()}
 			recorder := events.NewFakeRecorder(20)
 			// Only the node is exercised here.
 			testNode := nodetest.NewTestNodeOn(t, cl, fs, recorder, nodetest.WithFetcher(fetcher))
@@ -1612,8 +1614,8 @@ func TestEnsurePlugin_WaitsForExpectedOCIDigest(t *testing.T) {
 			require.Equal(t, metav1.ConditionFalse, condition.Status)
 
 			// Once the expected digest is available, the retry installs it and records its spec.
-			require.NoError(t, cache.Store(newPath, []byte("new artifact bytes"), 0o755))
-			require.NoError(t, cache.Set(string(artifact.KindPlugin), "default", "artifact", platform, newPath))
+			require.NoError(t, cachefake.WriteBlob(newPath, []byte("new artifact bytes"), 0o755))
+			require.NoError(t, cachefake.Reference(cache, string(artifact.KindPlugin), "default", "artifact", platform, newPath))
 			require.NoError(t, testNode.ApplyArtifact(ctx, parent, artifactNode))
 			testNode.PublishStatus(artifact.KindPlugin, parent, artifactNode)
 			require.Len(t, artifactNode.InstalledArtifacts, 1)

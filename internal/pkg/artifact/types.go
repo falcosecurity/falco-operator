@@ -90,7 +90,7 @@ const (
 	StoreActionAdded StoreAction = "Added"
 	// StoreActionUpdated means an existing artifact was replaced because its content changed.
 	StoreActionUpdated StoreAction = "Updated"
-	// StoreActionUnchanged means the artifact already existed and was up-to-date; nothing was written.
+	// StoreActionUnchanged means the artifact already existed and was up-to-date; nothing was installed.
 	StoreActionUnchanged StoreAction = "Unchanged"
 	// StoreActionPriorityChanged means the artifact content is unchanged but the priority changed;
 	// the file was moved/renamed to reflect the new load order.
