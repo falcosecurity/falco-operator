@@ -282,6 +282,8 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 // ensureDeployment ensures the Falco deployment or daemonset is created or updated.
 func (r *Reconciler) ensureDeployment(ctx context.Context, falco *instancev1alpha1.Falco) error {
 	logger := log.FromContext(ctx)
+	resourceType := resolveResourceType(falco.Spec.Type)
+	defaults := defaultsFor(falco, resourceType)
 
 	// Condition values to be set during reconciliation.
 	conditionStatus := metav1.ConditionTrue
@@ -298,11 +300,9 @@ func (r *Reconciler) ensureDeployment(ctx context.Context, falco *instancev1alph
 		))
 		// Until the workload is applied, the version of the previous one is still the deployed one.
 		if conditionStatus == metav1.ConditionTrue {
-			falco.Status.Version = instance.ResolveVersion(falco, resources.FalcoDefaults)
+			falco.Status.Version = defaults.version
 		}
 	}()
-
-	resourceType := resolveResourceType(falco.Spec.Type)
 
 	certSecretName := ""
 	if r.artifactMTLSEnabled {
@@ -310,7 +310,7 @@ func (r *Reconciler) ensureDeployment(ctx context.Context, falco *instancev1alph
 	}
 
 	logger.V(2).Info("Generating apply configuration from user input")
-	applyConfig, err := generateApplyConfiguration(falco, resourceType, certSecretName, r.artifactCABundleConfigMapName)
+	applyConfig, err := generateApplyConfiguration(falco, resourceType, defaults, certSecretName, r.artifactCABundleConfigMapName)
 	if err != nil {
 		logger.Error(err, "unable to generate apply configuration")
 		conditionStatus = metav1.ConditionFalse
@@ -340,7 +340,7 @@ func (r *Reconciler) ensureDeployment(ctx context.Context, falco *instancev1alph
 	}
 
 	// Keep the previous workload's configuration if preparing its replacement fails.
-	if err := r.ensureConfigMap(ctx, falco); err != nil {
+	if err := r.ensureConfigMap(ctx, falco, resourceType, defaults.effective); err != nil {
 		conditionStatus = metav1.ConditionFalse
 		conditionReason = instance.ReasonResourceApplyError
 		conditionMessage = fmt.Sprintf(instance.MessageFormatResourceApplyError, "ConfigMap", err.Error())
@@ -599,9 +599,10 @@ func (r *Reconciler) ensureService(ctx context.Context, falco *instancev1alpha1.
 }
 
 // ensureConfigMap ensures the ConfigMap is created or updated.
-func (r *Reconciler) ensureConfigMap(ctx context.Context, falco *instancev1alpha1.Falco) error {
-	resourceType := resolveResourceType(falco.Spec.Type)
-	configMapResource, err := resources.GenerateConfigMap(falco, defaultsFor(falco, resourceType), resourceType)
+func (r *Reconciler) ensureConfigMap(
+	ctx context.Context, falco *instancev1alpha1.Falco, resourceType string, defs *resources.InstanceDefaults,
+) error {
+	configMapResource, err := resources.GenerateConfigMap(falco, defs, resourceType)
 	if err != nil {
 		return fmt.Errorf("unsupported falco type: %s", resourceType)
 	}

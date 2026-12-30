@@ -19,6 +19,7 @@ package falco
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -830,7 +831,7 @@ func TestEnsureConfigMapError(t *testing.T) {
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(falco).Build()
 	r := NewReconciler(cl, scheme, events.NewFakeRecorder(10))
 
-	err := r.ensureConfigMap(context.Background(), falco)
+	err := r.ensureConfigMap(context.Background(), falco, "InvalidType", defaultsFor(falco, "InvalidType").effective)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "unsupported falco type")
 }
@@ -847,7 +848,7 @@ func TestEnsureConfigMapReloadControl(t *testing.T) {
 				cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(falco).Build()
 				r := NewReconciler(cl, scheme, events.NewFakeRecorder(10))
 
-				require.NoError(t, r.ensureConfigMap(t.Context(), falco))
+				require.NoError(t, r.ensureConfigMap(t.Context(), falco, kind, defaultsFor(falco, kind).effective))
 
 				configMap := &corev1.ConfigMap{}
 				require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(falco), configMap))
@@ -923,6 +924,40 @@ func TestReconcileWorkloadSwitchPreservesPreviousOnInvalidOverlay(t *testing.T) 
 			testutil.RequireCondition(t, falco.Status.Conditions, commonv1alpha1.ConditionReconciled.String(),
 				metav1.ConditionTrue, instance.ReasonResourceCreated)
 			assert.Equal(t, resources.FalcoDefaults.ImageTag, falco.Status.Version)
+		})
+	}
+}
+
+// The workload, the ConfigMap and the reported version come from the version and the driver of the Falco.
+func TestEnsureDeploymentDriver(t *testing.T) {
+	scheme := testutil.Scheme(t, instancev1alpha1.AddToScheme)
+	for _, tt := range []struct {
+		name, wantKind string
+		driver         *instancev1alpha1.FalcoDriver
+		wantDevVolume  bool
+	}{
+		{name: "unset", wantKind: instancev1alpha1.DriverKindNoDriver},
+		{name: "kmod", driver: &instancev1alpha1.FalcoDriver{Kind: instancev1alpha1.DriverKindKmod},
+			wantKind: instancev1alpha1.DriverKindKmod, wantDevVolume: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			falco := newTestFalcoType(resources.ResourceTypeDeployment)
+			falco.Spec.Version = new(falcoWithoutSocket)
+			falco.Spec.Driver = tt.driver
+			cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(falco).Build()
+			r := NewReconciler(cl, scheme, events.NewFakeRecorder(10))
+
+			require.NoError(t, r.ensureDeployment(t.Context(), falco))
+
+			configMap := &corev1.ConfigMap{}
+			require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(falco), configMap))
+			assert.Contains(t, configMap.Data["falco.yaml"], "engine:\n  kind: "+tt.wantKind+"\n")
+
+			deployment := &appsv1.Deployment{}
+			require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(falco), deployment))
+			hasDevVolume := slices.ContainsFunc(deployment.Spec.Template.Spec.Volumes, func(v corev1.Volume) bool { return v.Name == "dev-fs" })
+			assert.Equal(t, tt.wantDevVolume, hasDevVolume)
+			assert.Equal(t, falcoWithoutSocket, falco.Status.Version)
 		})
 	}
 }
