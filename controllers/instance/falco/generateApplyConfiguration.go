@@ -44,12 +44,10 @@ import (
 // A pod in the host PID namespace is refused unless it reloads Falco that way (see checkHostPID), and
 // so is one that still uses a host volume its driver leaves out (see checkDriverVolumes).
 func generateApplyConfiguration(
-	falco *instancev1alpha1.Falco, resourceType, artifactClientCertSecretName, artifactCABundleConfigMapName string,
+	falco *instancev1alpha1.Falco, resourceType string, defaults resolvedDefaults,
+	artifactClientCertSecretName, artifactCABundleConfigMapName string,
 ) (*unstructured.Unstructured, error) {
-	version := instance.ResolveVersion(falco, resources.FalcoDefaults)
-	defs := defaultsFor(falco, resourceType)
-
-	baseResource, err := resources.GenerateWorkload(resourceType, &falco.ObjectMeta, defs)
+	baseResource, err := resources.GenerateWorkload(resourceType, &falco.ObjectMeta, defaults.effective)
 	if err != nil {
 		return nil, err
 	}
@@ -59,7 +57,7 @@ func generateApplyConfiguration(
 		opts = append(opts, resources.WithArtifactClientCertOverlay(artifactClientCertSecretName, artifactCABundleConfigMapName))
 	}
 
-	userOverlay, err := resources.GenerateUserOverlay(resourceType, falco.Name, defs, opts...)
+	userOverlay, err := resources.GenerateUserOverlay(resourceType, falco.Name, defaults.effective, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -72,10 +70,10 @@ func generateApplyConfiguration(
 	if err != nil {
 		return nil, err
 	}
-	if err := checkHostPID(podSpec, version); err != nil {
+	if err := checkHostPID(podSpec, defaults.version); err != nil {
 		return nil, err
 	}
-	if err := checkDriverVolumes(podSpec, defs, resources.FalcoDefaultsFor(version)); err != nil {
+	if err := checkDriverVolumes(podSpec, defaults.effective, defaults.forVersion); err != nil {
 		return nil, err
 	}
 	return applyConfig, nil
@@ -175,16 +173,27 @@ func sidecarHasReloadSocket(podSpec *corev1.PodSpec) bool {
 	})
 }
 
-// defaultsFor returns the defaults for falco: those of its version, with the host access its driver
-// needs. Without spec.driver, a Deployment uses nodriver and a DaemonSet keeps every host mount.
-func defaultsFor(falco *instancev1alpha1.Falco, resourceType string) *resources.InstanceDefaults {
-	defs := resources.FalcoDefaultsFor(instance.ResolveVersion(falco, resources.FalcoDefaults))
+// resolvedDefaults are the version and the defaults of a Falco (see defaultsFor).
+type resolvedDefaults struct {
+	// version is the resolved Falco version.
+	version string
+	// forVersion are the defaults of that version, before the driver is applied.
+	forVersion *resources.InstanceDefaults
+	// effective are the defaults the workload and the ConfigMap are generated from.
+	effective *resources.InstanceDefaults
+}
+
+// defaultsFor resolves the version of falco and its defaults, before and after its driver is applied.
+// Without spec.driver, a Deployment uses nodriver and a DaemonSet keeps the defaults of its version.
+func defaultsFor(falco *instancev1alpha1.Falco, resourceType string) resolvedDefaults {
+	version := instance.ResolveVersion(falco, resources.FalcoDefaults)
+	defs := resources.FalcoDefaultsFor(version)
+	defaults := resolvedDefaults{version: version, forVersion: defs, effective: defs}
 	switch {
 	case falco.Spec.Driver != nil:
-		return resources.WithDriver(defs, falco.Spec.Driver.Kind)
+		defaults.effective = resources.WithDriver(defs, falco.Spec.Driver.Kind)
 	case resourceType == resources.ResourceTypeDeployment:
-		return resources.WithDriver(defs, instancev1alpha1.DriverKindNoDriver)
-	default:
-		return defs
+		defaults.effective = resources.WithDriver(defs, instancev1alpha1.DriverKindNoDriver)
 	}
+	return defaults
 }

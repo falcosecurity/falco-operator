@@ -479,7 +479,9 @@ func TestReconcile_DeletesOrphanedWorkload(t *testing.T) {
 
 	// Applied the way the controller does, but without the owner reference.
 	previousFalco := &instancev1alpha1.Falco{ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace}}
-	orphan, err := generateApplyConfiguration(previousFalco, resources.ResourceTypeDaemonSet, "", "")
+	orphan, err := generateApplyConfiguration(
+		previousFalco, resources.ResourceTypeDaemonSet, defaultsFor(previousFalco, resources.ResourceTypeDaemonSet), "", "",
+	)
 	require.NoError(t, err)
 	require.NoError(t, k8sClient.Apply(ctx, client.ApplyConfigurationFromUnstructured(orphan), client.FieldOwner(fieldManager)))
 	t.Cleanup(func() { _ = k8sClient.Delete(ctx, orphan) })

@@ -74,7 +74,7 @@ func TestGenerateApplyConfigurationDownloadTimeout(t *testing.T) {
 					if secure {
 						certName, caName = "client-tls", "artifact-ca"
 					}
-					result, err := generateApplyConfiguration(falco, kind, certName, caName)
+					result, err := generateApplyConfiguration(falco, kind, defaultsFor(falco, kind), certName, caName)
 					require.NoError(t, err)
 					var sidecar corev1.Container
 					require.NoError(t, runtime.DefaultUnstructuredConverter.FromUnstructured(
@@ -401,7 +401,7 @@ func TestGenerateApplyConfiguration(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			falco := tt.falco
-			result, err := generateApplyConfiguration(falco, tt.wantKind, "", "")
+			result, err := generateApplyConfiguration(falco, tt.wantKind, defaultsFor(falco, tt.wantKind), "", "")
 
 			if tt.wantErr != "" {
 				require.Error(t, err)
@@ -410,7 +410,7 @@ func TestGenerateApplyConfiguration(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.NotNil(t, result)
-			defs := defaultsFor(falco, tt.wantKind)
+			defs := defaultsFor(falco, tt.wantKind).effective
 
 			// Kind and identity.
 			assert.Equal(t, tt.wantKind, result.GetKind())
@@ -591,7 +591,7 @@ func TestGenerateApplyConfigurationImageRegistry(t *testing.T) {
 					defaultsBefore, err := json.Marshal(falcoDefs)
 					require.NoError(t, err)
 
-					result, err := generateApplyConfiguration(falco, kind, "", "")
+					result, err := generateApplyConfiguration(falco, kind, defaultsFor(falco, kind), "", "")
 					require.NoError(t, err)
 					assert.Equal(t, before, falco)
 					defaultsAfterFirst, err := json.Marshal(falcoDefs)
@@ -639,7 +639,7 @@ func TestGenerateApplyConfigurationImageRegistry(t *testing.T) {
 					}
 
 					first := result.DeepCopy()
-					repeated, err := generateApplyConfiguration(falco, kind, "", "")
+					repeated, err := generateApplyConfiguration(falco, kind, defaultsFor(falco, kind), "", "")
 					require.NoError(t, err)
 					assert.Equal(t, first, result)
 					assert.Equal(t, first, repeated)
@@ -660,7 +660,7 @@ func TestGenerateApplyConfigurationSidecarProbes(t *testing.T) {
 	falco := newTestFalcoName()
 	falco.Spec.Type = new(resources.ResourceTypeDeployment)
 
-	result, err := generateApplyConfiguration(falco, resources.ResourceTypeDeployment, "", "")
+	result, err := generateApplyConfiguration(falco, resources.ResourceTypeDeployment, defaultsFor(falco, resources.ResourceTypeDeployment), "", "")
 	require.NoError(t, err)
 
 	containers := mustGetContainers(t, result)
@@ -745,7 +745,7 @@ func TestGenerateApplyConfigurationSidecarAppArmorProfile(t *testing.T) {
 					}
 				}
 
-				result, err := generateApplyConfiguration(falco, resourceType, "", "")
+				result, err := generateApplyConfiguration(falco, resourceType, defaultsFor(falco, resourceType), "", "")
 				require.NoError(t, err)
 				require.Equal(t, resourceType, result.GetKind())
 
@@ -790,7 +790,8 @@ func TestGenerateApplyConfigurationMTLSWithUserSidecarOverride(t *testing.T) {
 	}
 
 	result, err := generateApplyConfiguration(
-		falco, resources.ResourceTypeDaemonSet, "test-f-artifact-client-tls", "test-falco-operator-artifact-ca-bundle",
+		falco, resources.ResourceTypeDaemonSet, defaultsFor(falco, resources.ResourceTypeDaemonSet),
+		"test-f-artifact-client-tls", "test-falco-operator-artifact-ca-bundle",
 	)
 	require.NoError(t, err)
 
@@ -830,7 +831,7 @@ func TestGenerateApplyConfigurationConfigMapVolume(t *testing.T) {
 	falco := newTestFalcoName()
 	falco.Spec.Type = new(resources.ResourceTypeDeployment)
 
-	result, err := generateApplyConfiguration(falco, resources.ResourceTypeDeployment, "", "")
+	result, err := generateApplyConfiguration(falco, resources.ResourceTypeDeployment, defaultsFor(falco, resources.ResourceTypeDeployment), "", "")
 	require.NoError(t, err)
 
 	volumes, _, _ := unstructured.NestedSlice(result.Object, "spec", "template", "spec", "volumes")
@@ -943,7 +944,7 @@ func TestGenerateApplyConfigurationReloadControl(t *testing.T) {
 					}}
 				}
 
-				result, err := generateApplyConfiguration(falco, kind, "", "")
+				result, err := generateApplyConfiguration(falco, kind, defaultsFor(falco, kind), "", "")
 				require.NoError(t, err)
 
 				containers := mustGetContainers(t, result)
@@ -1046,7 +1047,7 @@ func TestGenerateApplyConfigurationHostPID(t *testing.T) {
 					falco.Spec.PodTemplateSpec.Spec.Containers = append(falco.Spec.PodTemplateSpec.Spec.Containers, *sidecar)
 				}
 
-				result, err := generateApplyConfiguration(falco, resourceType, "", "")
+				result, err := generateApplyConfiguration(falco, resourceType, defaultsFor(falco, resourceType), "", "")
 				if tt.wantRefused != "" {
 					require.ErrorContains(t, err, "hostPID")
 					require.ErrorContains(t, err, tt.wantRefused)
@@ -1078,7 +1079,7 @@ func TestGenerateApplyConfigurationReloadControlInitOverrideWithoutSocket(t *tes
 			},
 		}}
 
-		result, err := generateApplyConfiguration(falco, resources.ResourceTypeDaemonSet, "", "")
+		result, err := generateApplyConfiguration(falco, resources.ResourceTypeDaemonSet, defaultsFor(falco, resources.ResourceTypeDaemonSet), "", "")
 		require.NoError(t, err)
 
 		initContainers, _, err := unstructured.NestedSlice(result.Object, "spec", "template", "spec", "initContainers")
@@ -1118,7 +1119,7 @@ func TestGenerateApplyConfigurationReloadControlUserOverrides(t *testing.T) {
 		},
 	}}
 
-	result, err := generateApplyConfiguration(falco, resources.ResourceTypeDaemonSet, "", "")
+	result, err := generateApplyConfiguration(falco, resources.ResourceTypeDaemonSet, defaultsFor(falco, resources.ResourceTypeDaemonSet), "", "")
 	require.NoError(t, err)
 
 	initContainers, _, err := unstructured.NestedSlice(result.Object, "spec", "template", "spec", "initContainers")
@@ -1155,7 +1156,7 @@ func TestGenerateApplyConfigurationReloadControlUserOverrides(t *testing.T) {
 
 	// An image set on the init container itself is kept.
 	falco.Spec.PodTemplateSpec.Spec.InitContainers[0].Image = "registry.example.com/init:custom"
-	result, err = generateApplyConfiguration(falco, resources.ResourceTypeDaemonSet, "", "")
+	result, err = generateApplyConfiguration(falco, resources.ResourceTypeDaemonSet, defaultsFor(falco, resources.ResourceTypeDaemonSet), "", "")
 	require.NoError(t, err)
 	initContainers, _, err = unstructured.NestedSlice(result.Object, "spec", "template", "spec", "initContainers")
 	require.NoError(t, err)
@@ -1166,7 +1167,7 @@ func TestGenerateApplyConfigurationDriver(t *testing.T) {
 	modernEBPF := &instancev1alpha1.FalcoDriver{Kind: instancev1alpha1.DriverKindModernEBPF}
 	podSpec := func(t *testing.T, falco *instancev1alpha1.Falco) *corev1.PodSpec {
 		t.Helper()
-		result, err := generateApplyConfiguration(falco, resources.ResourceTypeDeployment, "", "")
+		result, err := generateApplyConfiguration(falco, resources.ResourceTypeDeployment, defaultsFor(falco, resources.ResourceTypeDeployment), "", "")
 		require.NoError(t, err)
 		spec, err := podSpecOf(result)
 		require.NoError(t, err)
@@ -1187,7 +1188,7 @@ func TestGenerateApplyConfigurationDriver(t *testing.T) {
 		for _, version := range []string{falcoWithSocket, falcoWithoutSocket} {
 			falco := newTestFalcoName()
 			falco.Spec.Version = new(version)
-			assert.Equal(t, resources.FalcoDefaultsFor(version), defaultsFor(falco, resources.ResourceTypeDaemonSet))
+			assert.Equal(t, resources.FalcoDefaultsFor(version), defaultsFor(falco, resources.ResourceTypeDaemonSet).effective)
 		}
 	})
 
@@ -1258,7 +1259,7 @@ func TestGenerateApplyConfigurationDriver(t *testing.T) {
 					spec.Containers = []corev1.Container{container}
 				}
 				falco.Spec.PodTemplateSpec = &corev1.PodTemplateSpec{Spec: spec}
-				_, err := generateApplyConfiguration(falco, tt.resourceType, "", "")
+				_, err := generateApplyConfiguration(falco, tt.resourceType, defaultsFor(falco, tt.resourceType), "", "")
 				if !tt.wantErr {
 					require.NoError(t, err)
 					return
@@ -1297,7 +1298,7 @@ func TestGenerateApplyConfigurationDriver(t *testing.T) {
 					Volumes:    []corev1.Volume{hostPath(tt.volume)},
 					Containers: []corev1.Container{{Name: falcoDefs.ContainerName, VolumeMounts: tt.mounts}},
 				}}
-				_, err := generateApplyConfiguration(falco, tt.resourceType, "", "")
+				_, err := generateApplyConfiguration(falco, tt.resourceType, defaultsFor(falco, tt.resourceType), "", "")
 				if tt.wantErr {
 					require.ErrorContains(t, err, "sets the volume "+tt.volume)
 					return
