@@ -35,9 +35,10 @@ func store(blobPath string, content []byte, perm fs.FileMode) error {
 	return storeIn(NewCache(""), blobPath, content, perm)
 }
 
-// reference records in cache that an artifact resolves to the blob at blobPath, which must be there.
-func reference(cache *Cache, artifactType, namespace, name, platformKey, blobPath string) error {
-	return cache.Ensure(artifactType, namespace, name, platformKey, blobPath, 0, func(io.Writer) error {
+// reference records in cache that an artifact of namespace "ns" resolves to the blob at blobPath,
+// which must be there.
+func reference(cache *Cache, artifactType, name, platformKey, blobPath string) error {
+	return cache.Ensure(artifactType, "ns", name, platformKey, blobPath, 0, func(io.Writer) error {
 		return fmt.Errorf("no blob at %s", blobPath)
 	})
 }

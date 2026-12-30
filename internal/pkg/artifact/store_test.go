@@ -56,7 +56,7 @@ func (f interruptedFile) Write(data []byte) (int, error) {
 	if _, err := f.WriteCloser.Write(data); err != nil {
 		return 0, err
 	}
-	if err := f.WriteCloser.Close(); err != nil {
+	if err := f.Close(); err != nil {
 		return 0, err
 	}
 	panic("interrupted after staging write")

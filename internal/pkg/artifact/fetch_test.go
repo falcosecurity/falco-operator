@@ -57,9 +57,10 @@ func downloaded(t *testing.T, result FetchResult) string {
 // downloads returns the files f has downloaded and not discarded, of every kind.
 func downloads(t *testing.T, f *Fetcher) []string {
 	t.Helper()
-	var files []string
-	for _, info := range Kinds() {
-		files = append(files, stagedFiles(t, filepath.Join(info.Dir(f.Dirs), "any"))...)
+	kinds := Kinds()
+	files := make([]string, 0, len(kinds))
+	for i := range kinds {
+		files = append(files, stagedFiles(t, filepath.Join(kinds[i].Dir(f.Dirs), "any"))...)
 	}
 	return files
 }
