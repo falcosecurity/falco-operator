@@ -67,7 +67,7 @@ func TestCache_Sweep(t *testing.T) {
 				require.NoError(t, store(blobPath, []byte("x"), 0o755))
 				old := time.Now().Add(-time.Hour)
 				require.NoError(t, os.Chtimes(blobPath, old, old))
-				require.NoError(t, reference(c, "Plugin", "ns", "json", "", blobPath))
+				require.NoError(t, reference(c, "Plugin", "json", "", blobPath))
 				return blobPath
 			},
 			wantRemoved: 0,
@@ -145,7 +145,7 @@ func TestCache_Sweep_RefDirectorySurvivesWithSiblingBlob(t *testing.T) {
 	require.NoError(t, store(kept, []byte("y"), 0o755))
 	old := time.Now().Add(-time.Hour)
 	require.NoError(t, os.Chtimes(orphan, old, old))
-	require.NoError(t, reference(c, "Plugin", "ns", "json", "linux-amd64", kept))
+	require.NoError(t, reference(c, "Plugin", "json", "linux-amd64", kept))
 
 	removed, err := c.Sweep(context.Background())
 	require.NoError(t, err)
@@ -236,8 +236,8 @@ func TestSweeper_Start_DeferredEviction(t *testing.T) {
 	newBlob := filepath.Join(dir, "blobs", "v2")
 	require.NoError(t, store(oldBlob, []byte("v1"), 0o755))
 	require.NoError(t, store(newBlob, []byte("v2"), 0o755))
-	require.NoError(t, reference(c, "Rulesfile", "ns", "rules", "", oldBlob))
-	require.NoError(t, reference(c, "Rulesfile", "ns", "rules", "", newBlob)) // dereferences oldBlob
+	require.NoError(t, reference(c, "Rulesfile", "rules", "", oldBlob))
+	require.NoError(t, reference(c, "Rulesfile", "rules", "", newBlob)) // dereferences oldBlob
 
 	_, err := os.Stat(oldBlob)
 	require.NoError(t, err, "dereferenced blob must survive immediately, pending its grace period")

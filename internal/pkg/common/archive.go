@@ -75,7 +75,7 @@ func ExtractSingleFileFromTarGz(ctx context.Context, dst io.Writer, gzipStream i
 			if found {
 				return fmt.Errorf("multiple regular files found in tar archive")
 			}
-			if _, err := io.Copy(dst, tarReader); err != nil {
+			if _, err := io.Copy(dst, tarReader); err != nil { //nolint:gosec // an artifact has no size limit
 				return err
 			}
 			found = true

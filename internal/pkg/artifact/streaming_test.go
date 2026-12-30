@@ -119,8 +119,9 @@ func download(store *LocalStore, kind Kind, fetch func(dst io.Writer) (string, e
 // scanAll scans the artifacts of every kind on store, as a start does.
 func scanAll(t *testing.T, store *LocalStore) {
 	t.Helper()
-	for _, info := range Kinds() {
-		_, _ = store.ScanAll(t.Context(), info.Kind)
+	kinds := Kinds()
+	for i := range kinds {
+		_, _ = store.ScanAll(t.Context(), kinds[i].Kind)
 	}
 }
 
@@ -209,20 +210,20 @@ func TestDownloads_DoNotShareAFile(t *testing.T) {
 }
 
 func TestLocalStore_StoreRemovesStagedFileItCannotInstall(t *testing.T) {
-	fs := fsfake.NewMockFileSystem()
-	store := &LocalStore{FS: fs, Dirs: DefaultArtifactDirs()}
+	fsys := fsfake.NewMockFileSystem()
+	store := &LocalStore{FS: fsys, Dirs: DefaultArtifactDirs()}
 	result, err := download(store, KindRulesfile, func(io.Writer) (string, error) {
 		return sha256hex(nil), nil
 	})
 	require.NoError(t, err)
-	fs.RenameErr = errors.New("read-only file system")
+	fsys.RenameErr = errors.New("read-only file system")
 
 	action, file, err := store.Store(t.Context(), nil, "rules", 50, KindRulesfile, MediumOCI, result)
 
-	require.ErrorIs(t, err, fs.RenameErr)
+	require.ErrorIs(t, err, fsys.RenameErr)
 	assert.Equal(t, StoreActionNone, action)
 	assert.Nil(t, file)
-	assert.Empty(t, fs.Files)
+	assert.Empty(t, fsys.Files)
 }
 
 func TestLocalStore_ClosesTheFilesItOpens(t *testing.T) {
@@ -297,13 +298,13 @@ func TestLocalStore_VerifyOfMissingFile(t *testing.T) {
 }
 
 func TestLocalStore_ScanAllDiscardsDownloads_SkipsKindWithoutDirectory(t *testing.T) {
-	fs := fsfake.NewMockFileSystem()
+	fsys := fsfake.NewMockFileSystem()
 	unrelated := strings.Replace(StagingPattern(""), "*", "unrelated", 1)
-	fs.Files[unrelated] = nil
+	fsys.Files[unrelated] = nil
 
-	scanAll(t, &LocalStore{FS: fs})
+	scanAll(t, &LocalStore{FS: fsys})
 
-	assert.Contains(t, fs.Files, unrelated, "a file under the working directory is not a staged artifact")
+	assert.Contains(t, fsys.Files, unrelated, "a file under the working directory is not a staged artifact")
 }
 
 // The name of a staged file does not grow with the name of the artifact: an artifact whose own file
@@ -321,8 +322,8 @@ func TestDownload_OfArtifactWithLongestName(t *testing.T) {
 }
 
 func TestLocalStore_ScanAllDiscardsDownloads_GoesOnAfterAFileItCannotRemove(t *testing.T) {
-	fs := fsfake.NewMockFileSystem()
-	store := &LocalStore{FS: fs, Dirs: DefaultArtifactDirs()}
+	fsys := fsfake.NewMockFileSystem()
+	store := &LocalStore{FS: fsys, Dirs: DefaultArtifactDirs()}
 	var stuck, removable []string
 	for _, kind := range []Kind{KindPlugin, KindRulesfile} {
 		for _, paths := range []*[]string{&stuck, &removable} {
@@ -330,12 +331,12 @@ func TestLocalStore_ScanAllDiscardsDownloads_GoesOnAfterAFileItCannotRemove(t *t
 			*paths = append(*paths, staged.StagedPath)
 		}
 	}
-	fs.RemoveErrFor = map[string]error{stuck[0]: errors.New("busy"), stuck[1]: errors.New("busy")}
+	fsys.RemoveErrFor = map[string]error{stuck[0]: errors.New("busy"), stuck[1]: errors.New("busy")}
 
 	scanAll(t, store)
 
 	for _, path := range removable {
-		assert.NotContains(t, fs.Files, path)
+		assert.NotContains(t, fsys.Files, path)
 	}
 }
 
@@ -458,13 +459,13 @@ type sweepingPuller struct {
 	swept int
 }
 
-func (p *sweepingPuller) Pull(ctx context.Context, ref, os, arch string, creds auth.CredentialFunc, opts *puller.RegistryOptions, dst io.Writer) (*puller.RegistryResult, error) {
+func (p *sweepingPuller) Pull(ctx context.Context, ref, goos, goarch string, creds auth.CredentialFunc, opts *puller.RegistryOptions, dst io.Writer) (*puller.RegistryResult, error) {
 	removed, err := p.cache.Sweep(ctx)
 	if err != nil {
 		return nil, err
 	}
 	p.swept += removed
-	return p.MockOCIPuller.Pull(ctx, ref, os, arch, creds, opts, dst)
+	return p.MockOCIPuller.Pull(ctx, ref, goos, goarch, creds, opts, dst)
 }
 
 // The blob of the previous revision is evicted while the new one is pulled into the same directory:

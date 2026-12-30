@@ -324,7 +324,7 @@ func PullFile(ctx context.Context, p Puller, ref, os, arch string, creds auth.Cr
 	go func() { extracted <- extractLayer(ctx, dst, layer) }()
 
 	result, err := p.Pull(ctx, ref, os, arch, creds, opts, pulled)
-	pulled.CloseWithError(err)
+	_ = pulled.CloseWithError(err) // always nil
 	extractErr := <-extracted
 	if err != nil {
 		return nil, err

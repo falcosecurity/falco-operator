@@ -58,8 +58,8 @@ func (OS) MkdirAll(path string, perm fs.FileMode) error {
 func (OS) CreateTemp(dir, pattern string, perm fs.FileMode) (io.WriteCloser, string, error) {
 	prefix, suffix, _ := strings.Cut(pattern, "*")
 	for {
-		name := filepath.Join(dir, prefix+strconv.FormatUint(rand.Uint64(), 36)+suffix)
-		file, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm) //nolint:gosec // dir is one of the operator's own directories
+		name := filepath.Join(dir, prefix+strconv.FormatUint(rand.Uint64(), 36)+suffix) //nolint:gosec // the name must be free, not secret
+		file, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)         //nolint:gosec // dir is one of the operator's own directories
 		if errors.Is(err, fs.ErrExist) {
 			continue
 		}
