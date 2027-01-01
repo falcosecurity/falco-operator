@@ -18,6 +18,7 @@ package instance
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -31,6 +32,7 @@ import (
 // MergeApplyConfiguration merges a base workload with user-defined overrides
 // and normalizes its update strategy, returning the result as unstructured.
 // Each explicitly overridden env entry replaces the default entry with that name.
+// An overridden volume source, probe handler or mount subpath replaces the default one.
 // The kind parameter must be an apps/v1 resource kind (e.g., "Deployment", "DaemonSet").
 func MergeApplyConfiguration(kind string, baseResource runtime.Object, userOverrides *unstructured.Unstructured) (*unstructured.Unstructured, error) {
 	gvk := appsv1.SchemeGroupVersion.WithKind(kind)
@@ -53,6 +55,10 @@ func MergeApplyConfiguration(kind string, baseResource runtime.Object, userOverr
 
 	if err := replaceEnvOverrides(result, user); err != nil {
 		return nil, fmt.Errorf("replacing environment overrides: %w", err)
+	}
+
+	if err := removeReplacedAlternatives(result, user); err != nil {
+		return nil, fmt.Errorf("removing replaced defaults: %w", err)
 	}
 
 	if err := enforceStrategyConstraints(result); err != nil {
@@ -112,6 +118,70 @@ func replaceEnvOverrides(result, overrides *unstructured.Unstructured) error {
 		}
 	}
 	return nil
+}
+
+// removeReplacedAlternatives removes the default volume sources, probe handlers and mount subpaths
+// replaced by an override of another type: Kubernetes accepts only one of each, and merging keeps both.
+// Both inputs have already passed schema validation in managedfields.Merge.
+func removeReplacedAlternatives(result, overrides *unstructured.Unstructured) error {
+	path := []string{"spec", "template", "spec"}
+	overrideSpec, found, err := unstructured.NestedMap(overrides.Object, path...)
+	if err != nil || !found {
+		return err
+	}
+	podSpec, _, err := unstructured.NestedMap(result.Object, path...)
+	if err != nil {
+		return err
+	}
+
+	forEachOverride(podSpec, overrideSpec, "volumes", "name", func(volume, override map[string]any) {
+		// Every field of a volume other than its name is a source.
+		keepOverriddenAlternative(volume, override, func(field string) bool { return field != "name" })
+	})
+	for _, field := range []string{"containers", "initContainers"} {
+		forEachOverride(podSpec, overrideSpec, field, "name", func(container, override map[string]any) {
+			for _, field := range []string{"startupProbe", "livenessProbe", "readinessProbe"} {
+				probe, _ := container[field].(map[string]any)
+				overrideProbe, _ := override[field].(map[string]any)
+				keepOverriddenAlternative(probe, overrideProbe, func(field string) bool {
+					return slices.Contains([]string{"exec", "grpc", "httpGet", "tcpSocket"}, field)
+				})
+			}
+			forEachOverride(container, override, "volumeMounts", "mountPath", func(mount, override map[string]any) {
+				keepOverriddenAlternative(mount, override, func(field string) bool {
+					return field == "subPath" || field == "subPathExpr"
+				})
+			})
+		})
+	}
+
+	return unstructured.SetNestedMap(result.Object, podSpec, path...)
+}
+
+// forEachOverride calls fn with each entry of the overrides list in field and the merged entry with the same key.
+func forEachOverride(merged, overrides map[string]any, field, key string, fn func(merged, override map[string]any)) {
+	mergedEntries, _ := merged[field].([]any)
+	overrideEntries, _ := overrides[field].([]any)
+	for _, entry := range overrideEntries {
+		override, _ := entry.(map[string]any)
+		index := slices.IndexFunc(mergedEntries, func(entry any) bool {
+			candidate, ok := entry.(map[string]any)
+			return ok && candidate[key] == override[key]
+		})
+		if index >= 0 {
+			fn(mergedEntries[index].(map[string]any), override)
+		}
+	}
+}
+
+// keepOverriddenAlternative removes from merged the mutually exclusive fields that override does not set.
+// It changes nothing when override sets none of them, so the default one is retained.
+func keepOverriddenAlternative(merged, override map[string]any, isAlternative func(field string) bool) {
+	isOverridden := func(field string) bool { return isAlternative(field) && override[field] != nil }
+	if !slices.ContainsFunc(slices.Collect(maps.Keys(override)), isOverridden) {
+		return
+	}
+	maps.DeleteFunc(merged, func(field string, _ any) bool { return isAlternative(field) && !isOverridden(field) })
 }
 
 // enforceStrategyConstraints enforces Kubernetes strategy field
