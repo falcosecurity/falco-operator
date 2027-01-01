@@ -194,6 +194,18 @@ For an environment variable with the same `name`:
 This replacement applies to each explicitly overridden environment variable,
 not to the whole `env` list or every field of the Pod template.
 
+Kubernetes accepts only one source per volume, one handler per probe and one of `subPath` and
+`subPathExpr` per volume mount. An override that sets another one replaces the default one:
+
+| Operator default | Pod template override | Result |
+|------------------|-----------------------|--------|
+| Volume with `hostPath` | Volume with the same `name` and `emptyDir` | Only `emptyDir` remains |
+| Probe with `httpGet` | Same probe with `tcpSocket` | Only `tcpSocket` remains; the default timings and thresholds are retained |
+| Probe with `httpGet` | Same probe with only `periodSeconds` | The default `httpGet` is retained |
+| Volume mount with `subPath` | Mount with the same `mountPath` and `subPathExpr` | Only `subPathExpr` remains |
+
+An override of the same source or handler is merged with the default one field by field.
+
 ### Host PID namespace and BPF iterators
 
 With the `modern_ebpf` driver, recent Falco versions can read process and file information from the

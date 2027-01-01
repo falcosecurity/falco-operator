@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/intstr"
 
 	"github.com/falcosecurity/falco-operator/internal/pkg/builders"
 	"github.com/falcosecurity/falco-operator/internal/pkg/resources"
@@ -324,6 +325,174 @@ func TestMergeApplyConfigurationEnvOverrides(t *testing.T) {
 					})
 				}
 			}
+		}
+	}
+}
+
+// mergePodSpec merges template over the defaults in defs, checks that no input changes and returns the pod spec.
+func mergePodSpec(t *testing.T, kind string, defs *resources.InstanceDefaults, template *corev1.PodTemplateSpec) *corev1.PodSpec {
+	t.Helper()
+	base, err := resources.GenerateWorkload(kind, &metav1.ObjectMeta{Name: "test"}, defs)
+	require.NoError(t, err)
+	user, err := resources.GenerateUserOverlay(kind, "test", defs, resources.WithOverlayPodTemplateSpec(template))
+	require.NoError(t, err)
+	beforeBase, beforeUser := base.DeepCopyObject(), user.DeepCopy()
+	merged, err := MergeApplyConfiguration(kind, base, user)
+	require.NoError(t, err)
+	assert.Equal(t, beforeBase, base)
+	assert.Equal(t, beforeUser, user)
+	spec, found, err := unstructured.NestedMap(merged.Object, "spec", "template", "spec")
+	require.NoError(t, err)
+	require.True(t, found)
+	podSpec := &corev1.PodSpec{}
+	require.NoError(t, runtime.DefaultUnstructuredConverter.FromUnstructured(spec, podSpec))
+	return podSpec
+}
+
+func TestMergeApplyConfigurationVolumeOverrides(t *testing.T) {
+	hostPath := &corev1.HostPathVolumeSource{Path: "/var/run"}
+	hostDirectory := &corev1.HostPathVolumeSource{Path: "/run", Type: new(corev1.HostPathDirectory)}
+	emptyDir := &corev1.EmptyDirVolumeSource{}
+	configMap := &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "settings"}}
+	tests := map[string]struct {
+		base, override, want corev1.VolumeSource
+	}{
+		"hostPath to emptyDir": {
+			base:     corev1.VolumeSource{HostPath: hostPath},
+			override: corev1.VolumeSource{EmptyDir: emptyDir},
+			want:     corev1.VolumeSource{EmptyDir: emptyDir},
+		},
+		"emptyDir to configMap": {
+			base:     corev1.VolumeSource{EmptyDir: emptyDir},
+			override: corev1.VolumeSource{ConfigMap: configMap},
+			want:     corev1.VolumeSource{ConfigMap: configMap},
+		},
+		"same source is merged": {
+			base:     corev1.VolumeSource{HostPath: hostPath},
+			override: corev1.VolumeSource{HostPath: hostDirectory},
+			want:     corev1.VolumeSource{HostPath: hostDirectory},
+		},
+		"no source keeps the default": {
+			base: corev1.VolumeSource{HostPath: hostPath},
+			want: corev1.VolumeSource{HostPath: hostPath},
+		},
+		"invalid two sources": {
+			base:     corev1.VolumeSource{HostPath: hostPath},
+			override: corev1.VolumeSource{EmptyDir: emptyDir, ConfigMap: configMap},
+			want:     corev1.VolumeSource{EmptyDir: emptyDir, ConfigMap: configMap},
+		},
+	}
+	for _, kind := range []string{resources.ResourceTypeDeployment, resources.ResourceTypeDaemonSet} {
+		for name, tt := range tests {
+			t.Run(kind+"/"+name, func(t *testing.T) {
+				volumes := func(source corev1.VolumeSource) []corev1.Volume {
+					return []corev1.Volume{{Name: "data", VolumeSource: source}}
+				}
+				keep := corev1.Volume{Name: "keep", VolumeSource: corev1.VolumeSource{HostPath: hostPath}}
+				defs := &resources.InstanceDefaults{
+					ContainerName: "app", SupportsDaemonSet: true, Volumes: append(volumes(tt.base), keep),
+				}
+				got := mergePodSpec(t, kind, defs, &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Volumes: volumes(tt.override)}})
+				assert.Equal(t, append(volumes(tt.want), keep), got.Volumes)
+			})
+		}
+	}
+}
+
+func TestMergeApplyConfigurationProbeOverrides(t *testing.T) {
+	httpGet := &corev1.HTTPGetAction{Path: "/healthz", Port: intstr.FromInt32(8765)}
+	otherPort := &corev1.HTTPGetAction{Path: httpGet.Path, Port: intstr.FromInt32(9000)}
+	tcpSocket := &corev1.TCPSocketAction{Port: intstr.FromInt32(8765)}
+	exec := &corev1.ExecAction{Command: []string{"true"}}
+	grpc := &corev1.GRPCAction{Port: 8765, Service: new("health")}
+	base := corev1.Probe{PeriodSeconds: 15, FailureThreshold: 3, ProbeHandler: corev1.ProbeHandler{HTTPGet: httpGet}}
+	tests := map[string]struct {
+		override, want corev1.Probe
+	}{
+		"tcpSocket": {
+			override: corev1.Probe{ProbeHandler: corev1.ProbeHandler{TCPSocket: tcpSocket}},
+			want:     corev1.Probe{PeriodSeconds: 15, FailureThreshold: 3, ProbeHandler: corev1.ProbeHandler{TCPSocket: tcpSocket}},
+		},
+		"exec with timing": {
+			override: corev1.Probe{PeriodSeconds: 30, ProbeHandler: corev1.ProbeHandler{Exec: exec}},
+			want:     corev1.Probe{PeriodSeconds: 30, FailureThreshold: 3, ProbeHandler: corev1.ProbeHandler{Exec: exec}},
+		},
+		"grpc": {
+			override: corev1.Probe{ProbeHandler: corev1.ProbeHandler{GRPC: grpc}},
+			want:     corev1.Probe{PeriodSeconds: 15, FailureThreshold: 3, ProbeHandler: corev1.ProbeHandler{GRPC: grpc}},
+		},
+		"same handler is merged": {
+			override: corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Port: otherPort.Port}}},
+			want:     corev1.Probe{PeriodSeconds: 15, FailureThreshold: 3, ProbeHandler: corev1.ProbeHandler{HTTPGet: otherPort}},
+		},
+		"timing only keeps the default handler": {
+			override: corev1.Probe{PeriodSeconds: 30},
+			want:     corev1.Probe{PeriodSeconds: 30, FailureThreshold: 3, ProbeHandler: corev1.ProbeHandler{HTTPGet: httpGet}},
+		},
+		"invalid two handlers": {
+			override: corev1.Probe{ProbeHandler: corev1.ProbeHandler{Exec: exec, TCPSocket: tcpSocket}},
+			want:     corev1.Probe{PeriodSeconds: 15, FailureThreshold: 3, ProbeHandler: corev1.ProbeHandler{Exec: exec, TCPSocket: tcpSocket}},
+		},
+	}
+	probes := map[string]func(*corev1.Container) **corev1.Probe{
+		"startup":   func(c *corev1.Container) **corev1.Probe { return &c.StartupProbe },
+		"liveness":  func(c *corev1.Container) **corev1.Probe { return &c.LivenessProbe },
+		"readiness": func(c *corev1.Container) **corev1.Probe { return &c.ReadinessProbe },
+	}
+	for _, kind := range []string{resources.ResourceTypeDeployment, resources.ResourceTypeDaemonSet} {
+		for name, tt := range tests {
+			t.Run(kind+"/"+name, func(t *testing.T) {
+				defs := &resources.InstanceDefaults{
+					ContainerName: "app", SupportsDaemonSet: true,
+					StartupProbe: &base, LivenessProbe: &base, ReadinessProbe: &base,
+					InitContainers: []resources.ContainerDefaults{{Container: corev1.Container{
+						Name: "prepare", StartupProbe: &base, LivenessProbe: &base, ReadinessProbe: &base,
+					}}},
+				}
+				for probe, field := range probes {
+					app, prepare := corev1.Container{Name: "app"}, corev1.Container{Name: "prepare"}
+					*field(&app), *field(&prepare) = &tt.override, &tt.override
+					got := mergePodSpec(t, kind, defs, &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+						Containers: []corev1.Container{app}, InitContainers: []corev1.Container{prepare},
+					}})
+					for other, field := range probes {
+						want := &base
+						if other == probe {
+							want = &tt.want
+						}
+						assert.Equal(t, want, *field(&got.Containers[0]), "%s probe of the container, overriding %s", other, probe)
+						assert.Equal(t, want, *field(&got.InitContainers[0]), "%s probe of the init container, overriding %s", other, probe)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestMergeApplyConfigurationSubPathOverrides(t *testing.T) {
+	defaultMount := corev1.VolumeMount{Name: "config", MountPath: "/etc/falco/falco.yaml", SubPath: "falco.yaml"}
+	withSubPaths := func(subPath, subPathExpr string) corev1.VolumeMount {
+		return corev1.VolumeMount{Name: defaultMount.Name, MountPath: defaultMount.MountPath, SubPath: subPath, SubPathExpr: subPathExpr}
+	}
+	custom, expanded := withSubPaths("custom.yaml", ""), withSubPaths("", "$(NODE_NAME).yaml")
+	tests := map[string]struct {
+		override, want corev1.VolumeMount
+	}{
+		"subPathExpr":                  {override: expanded, want: expanded},
+		"subPath":                      {override: custom, want: custom},
+		"no subpath keeps the default": {override: withSubPaths("", ""), want: defaultMount},
+	}
+	for _, kind := range []string{resources.ResourceTypeDeployment, resources.ResourceTypeDaemonSet} {
+		for name, tt := range tests {
+			t.Run(kind+"/"+name, func(t *testing.T) {
+				defs := &resources.InstanceDefaults{
+					ContainerName: "app", SupportsDaemonSet: true, VolumeMounts: []corev1.VolumeMount{defaultMount},
+				}
+				got := mergePodSpec(t, kind, defs, &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "app", VolumeMounts: []corev1.VolumeMount{tt.override}}},
+				}})
+				assert.Equal(t, []corev1.VolumeMount{tt.want}, got.Containers[0].VolumeMounts)
+			})
 		}
 	}
 }
